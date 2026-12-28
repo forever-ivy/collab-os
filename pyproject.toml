@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "collab-os"
+version = "1.0.0"
+description = "Linux 虚拟桌面人机协同与控制权管理系统（燕山大学 OS 课程设计）"
+requires-python = ">=3.12"
+dependencies = [
+    "mcp>=2.0.0",
+    "pillow>=10.0.0",
+    "python-xlib>=0.33",
+    "uvicorn>=0.30.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "httpx>=0.27.0",
+    "pyinstaller>=6.0.0",
+]
+
+[project.scripts]
+collab-os = "collab_os.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
