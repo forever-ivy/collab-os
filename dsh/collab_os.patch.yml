@@ -1,0 +1,22 @@
+# DeepSeek Harness (dsh 0.3.0-rc.5) 原生 MCP 挂载补丁
+# 用法：
+#   1. 先启动本机控制程序：collab-os（默认监听 http://127.0.0.1:18765/mcp）
+#   2. 再启动 DSH：
+#        dsh web --patch ./dsh/collab_os.patch.yml
+#      或无头模式：
+#        dsh headless --patch ./dsh/collab_os.patch.yml "请先 observe 查看虚拟桌面..."
+
+- insert:
+    - id: mcp-collab-os
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        transport: streamable-http
+        serverName: collab_os
+        url: http://127.0.0.1:18765/mcp
+        headers: {}
+        toolCallTimeoutMs: 30000
+        closeTimeoutMs: 5000
+        expandTemplates: false
+        failOnStartupError: false
+        toolLoading: eager
+        catalogDescriptionMaxLength: 160
