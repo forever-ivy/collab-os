@@ -41,8 +41,16 @@ class ControlWindow:
 
         self.root = tk.Tk()
         self.root.title("Linux 虚拟桌面人机协同控制窗")
-        self.root.geometry("760x600+60+40")
-        self.root.minsize(700, 540)
+
+        screen_w = self.root.winfo_screenwidth()
+        self._hidpi = screen_w >= 2000 and self.root.winfo_fpixels("1i") < 140
+        self._scale = 1.5 if self._hidpi else 1.0
+        if self._hidpi:
+            self.root.geometry("1220x1180+90+100")
+            self.root.minsize(1100, 900)
+        else:
+            self.root.geometry("760x600+60+40")
+            self.root.minsize(700, 540)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self._busy_action = False
@@ -51,15 +59,26 @@ class ControlWindow:
         self._build_ui()
         self._schedule_refresh()
 
+    def _f(self, size: int) -> int:
+        return int(round(size * self._scale))
+
+    def _px(self, value: int) -> int:
+        return int(round(value * self._scale))
+
     def _build_ui(self) -> None:
+        style = ttk.Style(self.root)
+        style.configure("Treeview", font=(_FONT_FAMILY, self._f(9)), rowheight=self._px(24))
+        style.configure("Treeview.Heading", font=(_FONT_FAMILY, self._f(9), "bold"))
+        style.configure("TCombobox", font=(_FONT_FAMILY, self._f(10)))
+
         # 顶部状态灯条
-        self.banner_frame = tk.Frame(self.root, bg="#FEE2E2", padx=12, pady=10)
-        self.banner_frame.pack(fill=tk.X, padx=10, pady=(10, 4))
+        self.banner_frame = tk.Frame(self.root, bg="#FEE2E2", padx=self._px(12), pady=self._px(10))
+        self.banner_frame.pack(fill=tk.X, padx=self._px(10), pady=(self._px(10), self._px(4)))
 
         self.state_label = tk.Label(
             self.banner_frame,
             text="当前状态：已停止 (STOPPED)",
-            font=(_FONT_FAMILY, 13, "bold"),
+            font=(_FONT_FAMILY, self._f(13), "bold"),
             bg="#FEE2E2",
             fg="#B91C1C",
             anchor="w",
@@ -69,25 +88,26 @@ class ControlWindow:
         self.rule_label = tk.Label(
             self.banner_frame,
             text="协作边界提示：请等待状态灯变为绿色「人工可操作」后再点击虚拟桌面窗口进行修改。",
-            font=(_FONT_FAMILY, 9),
+            font=(_FONT_FAMILY, self._f(9)),
             bg="#FEE2E2",
             fg="#475569",
             anchor="w",
         )
-        self.rule_label.pack(fill=tk.X, pady=(3, 0))
+        self.rule_label.pack(fill=tk.X, pady=(self._px(3), 0))
 
         # 应用选择与四按钮栏
-        ctrl_frame = tk.Frame(self.root, padx=10, pady=6)
+        ctrl_frame = tk.Frame(self.root, padx=self._px(10), pady=self._px(6))
         ctrl_frame.pack(fill=tk.X)
 
-        tk.Label(ctrl_frame, text="任务应用：", font=(_FONT_FAMILY, 10)).pack(side=tk.LEFT)
+        tk.Label(ctrl_frame, text="任务应用：", font=(_FONT_FAMILY, self._f(10))).pack(side=tk.LEFT)
         self.app_var = tk.StringVar(value=self.config.app_preset)
         app_combo = ttk.Combobox(
             ctrl_frame,
             textvariable=self.app_var,
             values=["mousepad", "firefox"],
             state="readonly",
-            width=12,
+            font=(_FONT_FAMILY, self._f(10)),
+            width=11,
         )
         app_combo.pack(side=tk.LEFT, padx=(4, 12))
 
@@ -95,7 +115,7 @@ class ControlWindow:
             ctrl_frame,
             text="启动工作区",
             width=11,
-            font=(_FONT_FAMILY, 10, "bold"),
+            font=(_FONT_FAMILY, self._f(10), "bold"),
             bg="#0F766E",
             fg="white",
             command=self._on_start_clicked,
@@ -106,7 +126,7 @@ class ControlWindow:
             ctrl_frame,
             text="人工接管",
             width=11,
-            font=(_FONT_FAMILY, 10, "bold"),
+            font=(_FONT_FAMILY, self._f(10), "bold"),
             bg="#D97706",
             fg="white",
             command=self._on_takeover_clicked,
@@ -117,7 +137,7 @@ class ControlWindow:
             ctrl_frame,
             text="交还控制权",
             width=11,
-            font=(_FONT_FAMILY, 10, "bold"),
+            font=(_FONT_FAMILY, self._f(10), "bold"),
             bg="#2563EB",
             fg="white",
             command=self._on_handback_clicked,
@@ -127,8 +147,8 @@ class ControlWindow:
         self.btn_stop = tk.Button(
             ctrl_frame,
             text="急停",
-            width=10,
-            font=(_FONT_FAMILY, 10, "bold"),
+            width=9,
+            font=(_FONT_FAMILY, self._f(10), "bold"),
             bg="#DC2626",
             fg="white",
             command=self._on_stop_clicked,
@@ -139,11 +159,11 @@ class ControlWindow:
         info_frame = tk.LabelFrame(
             self.root,
             text="共享状态账本与 MCP 接入信息",
-            font=(_FONT_FAMILY, 9, "bold"),
-            padx=10,
-            pady=6,
+            font=(_FONT_FAMILY, self._f(9), "bold"),
+            padx=self._px(10),
+            pady=self._px(6),
         )
-        info_frame.pack(fill=tk.X, padx=10, pady=4)
+        info_frame.pack(fill=tk.X, padx=self._px(10), pady=self._px(4))
 
         self.info_vars: dict[str, tk.StringVar] = {}
         fields = [
@@ -158,12 +178,12 @@ class ControlWindow:
         ]
         for idx, (key, title) in enumerate(fields):
             row, col = divmod(idx, 2)
-            tk.Label(info_frame, text=f"{title}：", font=(_FONT_FAMILY, 9), width=13, anchor="e").grid(
-                row=row, column=col * 2, sticky="e", pady=2
+            tk.Label(info_frame, text=f"{title}：", font=(_FONT_FAMILY, self._f(9)), width=14, anchor="e").grid(
+                row=row, column=col * 2, sticky="e", padx=(8 if col else 0, 0), pady=2
             )
             var = tk.StringVar(value="-")
             self.info_vars[key] = var
-            tk.Label(info_frame, textvariable=var, font=("DejaVu Sans Mono", 9), anchor="w", width=30).grid(
+            tk.Label(info_frame, textvariable=var, font=("DejaVu Sans Mono", self._f(9)), anchor="w", width=25).grid(
                 row=row, column=col * 2 + 1, sticky="w", padx=(2, 8), pady=2
             )
         self.info_vars["mcp_url"].set(self.mcp_url)
@@ -172,11 +192,11 @@ class ControlWindow:
         proc_frame = tk.LabelFrame(
             self.root,
             text="受管进程组（PID / PPID / PGID / 状态）",
-            font=(_FONT_FAMILY, 9, "bold"),
-            padx=8,
-            pady=4,
+            font=(_FONT_FAMILY, self._f(9), "bold"),
+            padx=self._px(8),
+            pady=self._px(4),
         )
-        proc_frame.pack(fill=tk.X, padx=10, pady=4)
+        proc_frame.pack(fill=tk.X, padx=self._px(10), pady=self._px(4))
 
         self.proc_tree = ttk.Treeview(
             proc_frame,
@@ -185,11 +205,11 @@ class ControlWindow:
             height=4,
         )
         for col_id, col_name, col_w in (
-            ("role", "角色", 110),
-            ("pid", "PID", 80),
-            ("ppid", "PPID", 80),
-            ("pgid", "PGID", 80),
-            ("status", "状态 / 退出码", 150),
+            ("role", "角色", self._px(120)),
+            ("pid", "PID", self._px(90)),
+            ("ppid", "PPID", self._px(90)),
+            ("pgid", "PGID", self._px(90)),
+            ("status", "状态 / 退出码", self._px(170)),
         ):
             self.proc_tree.heading(col_id, text=col_name)
             self.proc_tree.column(col_id, width=col_w, anchor="center")
@@ -199,15 +219,15 @@ class ControlWindow:
         log_frame = tk.LabelFrame(
             self.root,
             text="实时状态转移与拦截日志",
-            font=(_FONT_FAMILY, 9, "bold"),
-            padx=8,
-            pady=4,
+            font=(_FONT_FAMILY, self._f(9), "bold"),
+            padx=self._px(8),
+            pady=self._px(4),
         )
-        log_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=(4, 10))
+        log_frame.pack(fill=tk.BOTH, expand=True, padx=self._px(10), pady=(self._px(4), self._px(10)))
 
         self.log_text = scrolledtext.ScrolledText(
             log_frame,
-            font=("DejaVu Sans Mono", 9),
+            font=("DejaVu Sans Mono", self._f(9)),
             height=10,
             state=tk.DISABLED,
         )
