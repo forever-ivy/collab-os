@@ -10,6 +10,7 @@ from .models import (
     ToolResponse,
     WorkspaceConfig,
 )
+from .workspace import WorkspaceManager
 
 __all__ = [
     "ALLOWED_KEYS",
@@ -20,4 +21,5 @@ __all__ = [
     "ProcessRecord",
     "ToolResponse",
     "WorkspaceConfig",
+    "WorkspaceManager",
 ]
