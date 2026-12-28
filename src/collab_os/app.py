@@ -1,0 +1,182 @@
+"""collab-os 统一启动入口：中文控制窗 + 本机回环 MCP 服务 + 打包自检模式。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import sys
+import time
+
+from collab_os.arbiter import ControlArbiter
+from collab_os.executor import GuardedX11Executor
+from collab_os.mcp_server import CollabMcpServer
+from collab_os.models import ControlState, ErrorCode, WorkspaceConfig
+from collab_os.workspace import WorkspaceManager
+
+
+def _run_self_test(config: WorkspaceConfig) -> int:
+    """E6 移动目录/换机打包自检：独立启动工作区、验证短接管交还、迟到拦截与零残留回收。"""
+    wm = WorkspaceManager(config=config)
+    arbiter = ControlArbiter(
+        max_text_len=config.max_text_len,
+        handoff_timeout_sec=config.handoff_timeout_sec,
+        driver_label="bundle_self_test",
+        trial_label="E6_self_test",
+        on_emergency_stop=wm.stop_all,
+    )
+    wm._on_xephyr_exit = arbiter.emergency_stop
+
+    report: dict[str, object] = {
+        "cwd": os.getcwd(),
+        "executable": sys.executable,
+        "host_display": os.environ.get("DISPLAY", ""),
+    }
+    try:
+        handle = wm.start_workspace(app_preset="mousepad")
+        executor = GuardedX11Executor(handle.display_str, handle.xauth_path)
+        attach = arbiter.attach_workspace(handle.workspace_id, executor, display_str=handle.display_str)
+        assert attach.ok, attach.message
+
+        obs_resp, obs = arbiter.observe("self_test_initial")
+        assert obs_resp.ok and obs is not None, obs_resp.message
+        old_vid = obs.view_id
+        old_gen = obs.generation
+
+        # 短文本输入（含中文）
+        t_resp = arbiter.type_text(old_vid, "周五上午", generation=old_gen)
+        assert t_resp.ok, t_resp.message
+
+        # 重放已消费 view_id 必须拒绝
+        replay = arbiter.type_text(old_vid, "重放", generation=old_gen)
+        assert not replay.ok and replay.code == ErrorCode.STALE_VIEW, replay.to_dict()
+
+        # 人工接管 → 人工期间拒绝 → 交还 → 迟到旧代次拒绝
+        tk_resp = arbiter.request_takeover("self_test")
+        assert tk_resp.ok and tk_resp.state == ControlState.HUMAN_CONTROL, tk_resp.to_dict()
+
+        blocked = arbiter.type_text(old_vid, "越权", generation=tk_resp.generation)
+        assert not blocked.ok and blocked.code == ErrorCode.HUMAN_IN_CONTROL, blocked.to_dict()
+
+        hb_resp = arbiter.handback()
+        assert hb_resp.ok and hb_resp.state == ControlState.AGENT_RUNNING, hb_resp.to_dict()
+
+        late = arbiter.type_text(old_vid, "迟到覆盖", generation=old_gen)
+        assert not late.ok and late.code == ErrorCode.STALE_GENERATION, late.to_dict()
+
+        # 急停并校验残留进程为 0
+        stop_resp = arbiter.emergency_stop("self_test_done")
+        assert stop_resp.state == ControlState.STOPPED, stop_resp.to_dict()
+        residuals = wm.last_residual_pids
+        assert len(residuals) == 0, f"发现残留受管进程: {residuals}"
+
+        report.update(
+            {
+                "status": "PASS",
+                "workspace_id": handle.workspace_id,
+                "display": handle.display_str,
+                "image_size": [obs.width, obs.height],
+                "replay_code": replay.code.value,
+                "human_blocked_code": blocked.code.value,
+                "late_code": late.code.value,
+                "residual_pids": residuals,
+                "exit_statuses": wm.last_exit_statuses,
+            }
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    except Exception as exc:
+        arbiter.emergency_stop("self_test_error")
+        report["status"] = "FAIL"
+        report["error"] = str(exc)
+        print(json.dumps(report, ensure_ascii=False, indent=2), file=sys.stderr)
+        return 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="collab-os",
+        description="Linux 虚拟桌面人机协同与控制权管理系统",
+    )
+    p.add_argument("--app", choices=["mousepad", "firefox"], default="mousepad", help="工作区默认应用")
+    p.add_argument("--url", default="https://excel.cloud.microsoft", help="Firefox 预设打开的网址")
+    p.add_argument("--width", type=int, default=1024, help="虚拟桌面宽度")
+    p.add_argument("--height", type=int, default=680, help="虚拟桌面高度")
+    p.add_argument("--display-start", type=int, default=99, help="虚拟显示起始编号")
+    p.add_argument("--mcp-port", type=int, default=18765, help="本机回环 MCP 服务端口")
+    p.add_argument("--log-path", default=None, help="JSONL 审计日志写入路径")
+    p.add_argument("--headless", action="store_true", help="无控制窗模式（仅启动工作区与本机 MCP 服务）")
+    p.add_argument("--self-test", action="store_true", help="运行打包移动目录自检并退出")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    config = WorkspaceConfig(
+        screen_width=args.width,
+        screen_height=args.height,
+        app_preset=args.app,
+        app_url=args.url,
+        display_start=args.display_start,
+        mcp_host="127.0.0.1",
+        mcp_port=args.mcp_port,
+        log_path=args.log_path,
+    )
+
+    if args.self_test:
+        return _run_self_test(config)
+
+    wm = WorkspaceManager(config=config)
+    arbiter = ControlArbiter(
+        max_text_len=config.max_text_len,
+        handoff_timeout_sec=config.handoff_timeout_sec,
+        driver_label="dsh_mcp",
+        trial_label="interactive",
+        log_path=config.log_path,
+        on_emergency_stop=wm.stop_all,
+    )
+    wm._on_xephyr_exit = arbiter.emergency_stop
+
+    mcp_server = CollabMcpServer(arbiter, host=config.mcp_host, port=config.mcp_port)
+    mcp_server.start()
+    print(f"[collab-os] 本机 MCP 服务已启动: {mcp_server.endpoint_url}", flush=True)
+
+    def _handle_sig(_signum: int, _frame: object) -> None:
+        arbiter.emergency_stop("signal_interrupt")
+        mcp_server.stop()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+
+    try:
+        if args.headless:
+            handle = wm.start_workspace(app_preset=config.app_preset, app_url=config.app_url)
+            executor = GuardedX11Executor(handle.display_str, handle.xauth_path)
+            arbiter.attach_workspace(handle.workspace_id, executor, display_str=handle.display_str)
+            print(
+                f"[collab-os] 无控制窗模式就绪: workspace={handle.workspace_id} display={handle.display_str}",
+                flush=True,
+            )
+            while arbiter.snapshot()["state"] != ControlState.STOPPED.value:
+                time.sleep(0.3)
+            return 0
+
+        from collab_os.control_window import ControlWindow
+
+        win = ControlWindow(
+            config=config,
+            workspace_manager=wm,
+            arbiter=arbiter,
+            mcp_url=mcp_server.endpoint_url,
+        )
+        win.run()
+        return 0
+    finally:
+        arbiter.emergency_stop("process_exit")
+        mcp_server.stop()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
