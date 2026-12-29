@@ -5,16 +5,23 @@ from __future__ import annotations
 import inspect
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
+from time import monotonic
 from typing import Protocol
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from collab_os.executor import GuardedX11Executor
+from collab_os.executor import GuardedX11Executor, _bounded_call
 from collab_os.models import ControlState as State
 
 from .theme import TAKEOVER_STATES
 
 MAX_CLEANUP_RETRIES = 2
+CLEANUP_TIMEOUT_SEC = 8.0
+
+
+def _accepts_keyword(method, name):
+    parameters = inspect.signature(method).parameters
+    return name in parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
 
 
 def _exited(handle):
@@ -66,15 +73,22 @@ class UiController(QObject):
         self.config = config
         self.wm = workspace_manager
         self.arbiter = arbiter
+        reset_ime = getattr(workspace_manager, "reset_input_method_for_agent", None)
+        set_reset = getattr(arbiter, "set_handback_reset_ime_callback", None)
+        if reset_ime and set_reset:
+            set_reset(reset_ime)
         self.subscription = arbiter.subscribe_events(replay=128)
         self._control = ThreadPoolExecutor(1, thread_name_prefix="workspace")
         self._emergency = ThreadPoolExecutor(1, thread_name_prefix="emergency")
         self._scanner = ThreadPoolExecutor(1, thread_name_prefix="processes")
         self._tasks: dict[str, tuple[int, str, Future]] = {}
         self._cancel = threading.Event()
+        self._launch_token = None
         self.launch_epoch = 0
         self.closing = self.closed = False
         self.cleanup_error = ""
+        self._legacy_cleanup_error = ""
+        self._cleanup_deadline = None
         self._retries = 0
         self._last = None
         self._ready = False
@@ -108,19 +122,30 @@ class UiController(QObject):
     def can_start(self, snapshot):
         return (
             not self.closing
-            and not self.cleanup_error
             and snapshot["state"] == State.STOPPED
             and not self._tasks.keys() - {"scan"}
-            and self.wm.handle is None
-            and not getattr(self.wm, "last_residual_pids", [])
+            and not self._pending_cleanup(snapshot)
         )
+
+    def _pending_cleanup(self, snapshot):
+        # Old arbiters only report failures in their stop response. Keep
+        # those failures until a retry succeeds or a newer snapshot confirms it.
+        problem = self._cleanup_problem(snapshot)
+        return problem if "cleanup_ok" in snapshot else problem or self._legacy_cleanup_error
 
     def publish(self, *, force=False):
         if self.closing:
             return
         snapshot = self.arbiter.snapshot()
+        # Watchdog, handoff and handback stops have no GUI stop future. A
+        # handle between start_workspace and attach is owned by the launch.
+        previous_error = self.cleanup_error
+        if not self.starting and not self.stopping:
+            self.cleanup_error = self._pending_cleanup(snapshot) if snapshot["state"] == State.STOPPED else ""
+            if previous_error and not self.cleanup_error:
+                self.cleanupFinished.emit(None)
         ready = self.can_start(snapshot)
-        if force or snapshot != self._last or ready != self._ready:
+        if force or snapshot != self._last or ready != self._ready or previous_error != self.cleanup_error:
             self._last, self._ready = snapshot, ready
             self.snapshotChanged.emit(snapshot)
 
@@ -138,10 +163,13 @@ class UiController(QObject):
         # Reserve before the worker can be queued. Stop invalidates the token
         # under the very same lock that commits attach_workspace.
         begin = getattr(self.arbiter, "begin_launch_token", None)
-        token = begin() if begin else None
+        self._launch_token = begin() if begin else None
         self.launch_epoch += 1
         self._cancel = threading.Event()
-        self._submit("start", self._control, self._launch, preset, parent_xid, self._cancel, token)
+        self._cleanup_deadline = None
+        self._submit(
+            "start", self._control, self._launch, preset, parent_xid, self._cancel, self._launch_token
+        )
 
     def _launch(self, preset, parent_xid, cancel, token):
         if cancel.is_set():
@@ -152,6 +180,9 @@ class UiController(QObject):
         executor = None
         attached = False
         try:
+            bind = getattr(self.arbiter, "bind_launch_workspace", None)
+            if bind and token is not None and bind(token, handle.workspace_id) is False:
+                raise RuntimeError("工作区启动已取消")
             if _exited(handle):
                 raise RuntimeError("Xephyr 在工作区挂载前已退出")
             if cancel.is_set():
@@ -160,10 +191,7 @@ class UiController(QObject):
             attach = self.arbiter.attach_workspace
             kwargs = {"display_str": handle.display_str}
             # Do not retry a TypeError from *inside* attach: it may have committed.
-            parameters = inspect.signature(attach).parameters
-            if "launch_token" in parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()
-            ):
+            if _accepts_keyword(attach, "launch_token"):
                 kwargs["launch_token"] = token
             if cancel.is_set():
                 return None
@@ -174,10 +202,10 @@ class UiController(QObject):
                 raise RuntimeError(getattr(response, "message", "") or "工作区挂载被拒绝")
             attached = True
             if _exited(handle):
-                self.arbiter.emergency_stop("xephyr_exited")
+                self._cleanup_call(self.arbiter.emergency_stop, "xephyr_exited")
                 raise RuntimeError("Xephyr 在工作区挂载时已退出")
             if cancel.is_set():
-                self.arbiter.emergency_stop("launch_cancelled")
+                self._cleanup_call(self.arbiter.emergency_stop, "launch_cancelled")
                 return None
             return handle
         finally:
@@ -185,13 +213,14 @@ class UiController(QObject):
                 # An attach may commit before its audit write raises.
                 snapshot = self.arbiter.snapshot()
                 if snapshot["workspace_id"] == handle.workspace_id and snapshot["state"] != State.STOPPED:
-                    self.arbiter.emergency_stop("attach_failed")
+                    self._cleanup_call(self.arbiter.emergency_stop, "attach_failed")
                 else:
                     try:
                         if executor is not None:
                             executor.close()
                     finally:
-                        self.wm.stop_all(reason="launch_cancelled" if cancel.is_set() else "attach_failed")
+                        reason = "launch_cancelled" if cancel.is_set() else "attach_failed"
+                        self._cleanup_call(self.wm.stop_all, reason=reason)
 
     def takeover(self, reason: str = "ui_button") -> None:
         if (
@@ -220,53 +249,77 @@ class UiController(QObject):
             return
         self.launch_epoch += 1
         self._cancel.set()
+        # Also runs synchronously on shutdown. The launch may already have
+        # passed its last Event check, with the emergency worker still queued.
+        cancel = getattr(self.arbiter, "cancel_launch_token", None)
+        if cancel:
+            cancel(self._launch_token)
+        self._cleanup_deadline = monotonic() + CLEANUP_TIMEOUT_SEC
         self._retries = 0
         self._stop_reason = reason
-        self.cleanup_error = ""
         launch = self._tasks.get("start")
         self._submit("stop", self._emergency, self._stop, reason, launch[-1] if launch else None)
 
+    def _cleanup_call(self, method, *args, **kwargs):
+        # One budget includes the initial stop, launch rollback and all retries.
+        # Bound the wait even for older callbacks without a timeout parameter.
+        deadline = self._cleanup_deadline or monotonic() + CLEANUP_TIMEOUT_SEC
+        accepts_timeout = _accepts_keyword(method, "timeout_sec")
+        remaining = deadline - monotonic()
+        if accepts_timeout:
+            kwargs["timeout_sec"] = remaining
+        return _bounded_call(lambda: method(*args, **kwargs), remaining)
+
     def _stop(self, reason, launch):
         # Never queue behind a pending takeover, a launch, or a slow /proc scan.
+        snapshot = self.arbiter.snapshot()
+        if not launch and snapshot["state"] == State.STOPPED and self._pending_cleanup(snapshot):
+            return self._retry_cleanup()
         try:
-            result = self.arbiter.emergency_stop(reason)
+            result = self._cleanup_call(self.arbiter.emergency_stop, reason)
         finally:
             if launch:
                 # The initial STOPPED response can predate a late attach.
-                launch.exception()
+                launch.exception(timeout=max(0, self._cleanup_deadline - monotonic()))
                 if self.arbiter.snapshot()["state"] != State.STOPPED:
-                    result = self.arbiter.emergency_stop(reason)
+                    result = self._cleanup_call(self.arbiter.emergency_stop, reason)
         return result
 
     def _retry_cleanup(self):
-        # Once STOPPED, emergency_stop can be a no-op. Retry the outstanding
-        # process cleanup directly, without another launch or control worker.
-        if self.arbiter.snapshot()["state"] == State.STOPPED and (
-            self.wm.handle is not None or getattr(self.wm, "last_residual_pids", [])
-        ):
-            return self.wm.stop_all(reason=self._stop_reason)
-        return self.arbiter.emergency_stop(self._stop_reason)
+        if self.arbiter.snapshot()["state"] != State.STOPPED:
+            return self._cleanup_call(self.arbiter.emergency_stop, self._stop_reason)
+        retry = getattr(self.arbiter, "retry_cleanup", None)
+        if retry:
+            return self._cleanup_call(retry)
+        return self._cleanup_call(self.wm.stop_all, reason=self._stop_reason)
 
-    def _check_cleanup(self, future):
-        error = future.exception()
-        result = None if error else future.result()
+    def _cleanup_problem(self, snapshot, result=None, error=None):
         data = result if isinstance(result, dict) else getattr(result, "data", None) or {}
         problems = []
         if error:
-            problems.append(str(error) or type(error).__name__)
+            problems.append(
+                "清理超时" if isinstance(error, TimeoutError) else str(error) or type(error).__name__
+            )
+        if snapshot.get("cleanup_ok", True) is False:
+            problems.append(snapshot.get("cleanup_error", "") or "清理未完成")
         elif not getattr(result, "ok", True) or not data.get("cleanup_ok", True) or data.get("cleanup_error"):
             problems.append(str(data.get("cleanup_error") or getattr(result, "message", "") or "清理未完成"))
-        if self.arbiter.snapshot()["state"] != State.STOPPED or self.wm.handle is not None:
+        if snapshot["state"] != State.STOPPED or self.wm.handle is not None:
             problems.append("工作区仍在运行")
         residual = getattr(self.wm, "last_residual_pids", []) or data.get("residual_pids", [])
         if residual:
             problems.append(f"残留 PID {', '.join(map(str, residual))}")
-        if not problems:
-            self.cleanup_error = ""
+        return "工作区清理失败 · " + " · ".join(problems) if problems else ""
+
+    def _check_cleanup(self, future, snapshot):
+        error = future.exception()
+        result = None if error else future.result()
+        self.cleanup_error = self._cleanup_problem(snapshot, result, error)
+        self._legacy_cleanup_error = self.cleanup_error if "cleanup_ok" not in snapshot else ""
+        if not self.cleanup_error:
             self.cleanupFinished.emit(result)
             return
-        self.cleanup_error = "工作区清理失败 · " + " · ".join(problems)
-        if self._retries < MAX_CLEANUP_RETRIES:
+        if self._retries < MAX_CLEANUP_RETRIES and monotonic() < self._cleanup_deadline:
             self._retries += 1
             self.operationFailed.emit(
                 "stop", f"{self.cleanup_error}，正在重试（{self._retries}/{MAX_CLEANUP_RETRIES}）"
@@ -288,11 +341,13 @@ class UiController(QObject):
 
     def _collect(self, name, epoch, workspace, future):
         del self._tasks[name]
+        if name == "start":
+            self._launch_token = None
         snapshot = self.arbiter.snapshot()
         current = epoch == self.launch_epoch and (name == "start" or workspace == snapshot["workspace_id"])
         error = future.exception()
         if name == "stop":
-            self._check_cleanup(future)
+            self._check_cleanup(future, snapshot)
         elif error is not None:
             if current:
                 self.operationFailed.emit(name, str(error))

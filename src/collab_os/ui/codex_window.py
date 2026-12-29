@@ -6,7 +6,7 @@ import sys
 import threading
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEvent, QRectF, Qt, QTimer
+from PySide6.QtCore import QEvent, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
     QGuiApplication,
@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 from collab_os.models import ControlState as State
 from collab_os.models import WorkspaceConfig
 
-from .controller import MAX_CLEANUP_RETRIES, UiController, UiEventBatchLike
+from .controller import UiController, UiEventBatchLike
 from .hud import HudPill
 from .inspector_drawer import BLOCKED, InspectorDrawer
 from .orb_widget import GlowFrame
@@ -39,6 +39,19 @@ from .x11_host import HostError, X11Host
 if TYPE_CHECKING:
     from collab_os.arbiter import ControlArbiter
     from collab_os.workspace import WorkspaceManager
+
+
+RESIZE_MARGIN = 8
+RESIZE_CURSORS = {
+    Qt.Edge.LeftEdge: Qt.CursorShape.SizeHorCursor,
+    Qt.Edge.RightEdge: Qt.CursorShape.SizeHorCursor,
+    Qt.Edge.TopEdge: Qt.CursorShape.SizeVerCursor,
+    Qt.Edge.BottomEdge: Qt.CursorShape.SizeVerCursor,
+    Qt.Edge.TopEdge | Qt.Edge.LeftEdge: Qt.CursorShape.SizeFDiagCursor,
+    Qt.Edge.BottomEdge | Qt.Edge.RightEdge: Qt.CursorShape.SizeFDiagCursor,
+    Qt.Edge.TopEdge | Qt.Edge.RightEdge: Qt.CursorShape.SizeBDiagCursor,
+    Qt.Edge.BottomEdge | Qt.Edge.LeftEdge: Qt.CursorShape.SizeBDiagCursor,
+}
 
 
 class _GlassShell(QWidget):
@@ -100,6 +113,8 @@ class CodexWindow(QMainWindow):
         self._grab_requested = False
         self._quitting = False
         self._cleanup_warning = None
+        self._resize_drag = None
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
         self._snapshot = arbiter.snapshot()
         self._focus_tries = 0
         self._collapsed_width = None
@@ -177,6 +192,7 @@ class CodexWindow(QMainWindow):
         self.controller.eventsReceived.connect(self._events)
         self.controller.processesChanged.connect(self.drawer.set_processes)
         self.controller.operationFailed.connect(self._error)
+        self.controller.cleanupFinished.connect(self.hud.clear_notice)
         self.controller.shutdownReady.connect(self._shutdown_ready)
         QApplication.instance().installEventFilter(self)
         QApplication.instance().aboutToQuit.connect(self._before_quit)
@@ -335,7 +351,7 @@ class CodexWindow(QMainWindow):
             taking=c.takeover_requested,
             returning=c.returning,
             can_start=ready,
-            cleanup_failed=bool(c.cleanup_error) and not c.stopping,
+            cleanup_error=c.cleanup_error if not c.stopping else "",
         )
         view.start.setEnabled(ready)
         view.apps.setEnabled(ready)
@@ -460,13 +476,94 @@ class CodexWindow(QMainWindow):
         if self.controller.arbiter.snapshot()["state"] != State.STOPPED or self.controller.starting:
             self._stop("esc_hotkey")
 
+    def _resize_edges(self, point):
+        # The outer strip fits inside the viewport gutter and the HUD's
+        # button margins, including when there is no compositor shadow.
+        edges = Qt.Edge(0)
+        if self.isMaximized() or self.isFullScreen() or not self.rect().contains(point):
+            return edges
+        if point.x() < RESIZE_MARGIN:
+            edges |= Qt.Edge.LeftEdge
+        elif point.x() >= self.width() - RESIZE_MARGIN:
+            edges |= Qt.Edge.RightEdge
+        if point.y() < RESIZE_MARGIN:
+            edges |= Qt.Edge.TopEdge
+        elif point.y() >= self.height() - RESIZE_MARGIN:
+            edges |= Qt.Edge.BottomEdge
+        return edges
+
+    def _resize_cursor(self, point):
+        cursor = RESIZE_CURSORS.get(self._resize_edges(point))
+        if cursor is None:
+            if self.testAttribute(Qt.WidgetAttribute.WA_SetCursor):
+                self.unsetCursor()
+        elif cursor != self.cursor().shape():
+            self.setCursor(cursor)
+
+    def _drag_resize(self, point):
+        edges, origin, initial = self._resize_drag
+        delta = point - origin
+        rect = QRect(initial)
+        minimum = self.minimumSize().expandedTo(self.minimumSizeHint())
+        # QRect's right and bottom coordinates are inclusive. Keep the
+        # opposite edges anchored even after dragging past minimumSize.
+        if edges & Qt.Edge.LeftEdge:
+            rect.setLeft(min(rect.left() + delta.x(), rect.right() + 1 - minimum.width()))
+        elif edges & Qt.Edge.RightEdge:
+            rect.setWidth(max(minimum.width(), rect.width() + delta.x()))
+        if edges & Qt.Edge.TopEdge:
+            rect.setTop(min(rect.top() + delta.y(), rect.bottom() + 1 - minimum.height()))
+        elif edges & Qt.Edge.BottomEdge:
+            rect.setHeight(max(minimum.height(), rect.height() + delta.y()))
+        self.setGeometry(rect)
+
+    def _resize_event(self, obj, event):
+        # Filter child presses before the HUD can interpret a top edge as
+        # a title drag. Qt keeps delivering moves to the pressed widget.
+        kind = event.type()
+        if not isinstance(obj, QWidget) or obj.window() is not self:
+            return False
+        point = event.globalPosition().toPoint()
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            edges = self._resize_edges(self.mapFromGlobal(point))
+            if not edges:
+                return False
+            resize = getattr(self.windowHandle(), "startSystemResize", None)
+            try:
+                started = resize and resize(edges)
+            except RuntimeError:
+                started = False
+            if not started:
+                self._resize_drag = edges, point, self.geometry()
+        elif kind == QEvent.Type.MouseMove and event.buttons() & Qt.MouseButton.LeftButton:
+            self._drag_resize(point)
+        elif kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            self._resize_drag = None
+            self._resize_cursor(self.mapFromGlobal(point))
+        else:
+            return False
+        event.accept()
+        return True
+
     def eventFilter(self, obj, event):
         kind = event.type()
         if self.closing:
             return False
+        if (
+            kind == QEvent.Type.MouseButtonPress
+            or self._resize_drag
+            and kind in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonRelease)
+        ) and self._resize_event(obj, event):
+            return True
         if obj is self.overlay and kind == QEvent.Type.WindowDeactivate:
             self._schedule()
         if obj is self:
+            if kind in (QEvent.Type.HoverEnter, QEvent.Type.HoverMove) and not self._resize_drag:
+                self._resize_cursor(event.position().toPoint())
+            if kind in (QEvent.Type.HoverLeave, QEvent.Type.WindowStateChange, QEvent.Type.Hide):
+                self.unsetCursor()
+            if kind in (QEvent.Type.WindowStateChange, QEvent.Type.Hide, QEvent.Type.WindowDeactivate):
+                self._resize_drag = None
             if self.overlay and kind in (QEvent.Type.Hide, QEvent.Type.WindowStateChange):
                 self.overlay.hide()
             if kind == QEvent.Type.WinIdChange:
@@ -541,7 +638,7 @@ class CodexWindow(QMainWindow):
     def _shutdown_ready(self):
         error = self.controller.cleanup_error
         if error:
-            message = f"{error}。已重试 {MAX_CLEANUP_RETRIES} 次，仍无法确认所有进程已退出。请检查残留进程。"
+            message = f"{error}。仍无法确认所有进程已退出，请检查残留进程。"
             print(f"[collab-os] {message}", file=sys.stderr, flush=True)
             if not self._quitting:
                 # Keep the shield and the native parent alive until acknowledged.

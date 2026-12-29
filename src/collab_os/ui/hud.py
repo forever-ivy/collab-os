@@ -229,8 +229,9 @@ class HudPill(QWidget):
         taking=False,
         returning=False,
         can_start=True,
-        cleanup_failed=False,
+        cleanup_error="",
     ):
+        cleanup_failed = bool(cleanup_error)
         self.orb.set_state(State.AGENT_RUNNING if starting else state)
         label = STATES[state].label
         if stopping:
@@ -254,7 +255,7 @@ class HudPill(QWidget):
         self.stop.setText("重试清理" if cleanup_failed else "急停")
         self.stop.setEnabled(not stopping)
         shortcut = "Ctrl+Shift+Esc" if state == State.HUMAN_CONTROL else "Esc"
-        self.stop.setToolTip("重试清理" if cleanup_failed else shortcut)
+        self.stop.setToolTip(f"重试清理\n{cleanup_error}" if cleanup_failed else shortcut)
         self.keycap.setText("Ctrl+Shift+Esc" if state == State.HUMAN_CONTROL else "Esc 急停")
         self.keycap.setVisible(not stopped and not stopping)
         self.layout().activate()

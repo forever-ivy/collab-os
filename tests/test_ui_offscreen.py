@@ -13,7 +13,7 @@ import pytest
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QRect, Qt, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QRect, Qt, Signal
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -75,6 +75,9 @@ class FakeWorkspaceManager:
         self.exit_early = False
         self.cleanup_failures = 0
         self.cleanup_calls = 0
+        self.cleanup_timeouts = []
+        self.ime_warning = ""
+        self.ime_resets = []
 
     def start_workspace(self, app_preset=None, app_url=None, *, parent_xid=None):
         assert threading.current_thread() is not threading.main_thread()
@@ -90,13 +93,21 @@ class FakeWorkspaceManager:
             screen_width=1024,
             screen_height=680,
             parent_xid=parent_xid,
+            ime_warning=self.ime_warning,
         )
         if self.exit_early:
             self.handle.exited.set()
         return self.handle
 
-    def stop_all(self, reason="stop"):
+    def reset_input_method_for_agent(self, timeout_sec):
+        assert threading.current_thread() is not threading.main_thread()
+        self.ime_resets.append(timeout_sec)
+        return True, ""
+
+    def stop_all(self, reason="stop", *, timeout_sec=None):
+        assert threading.current_thread() is not threading.main_thread()
         self.cleanup_calls += 1
+        self.cleanup_timeouts.append(timeout_sec)
         if self.cleanup_failures:
             self.cleanup_failures -= 1
             self.last_residual_pids = [1234]
@@ -127,6 +138,8 @@ class FakeArbiter:
             "stop_reason": "not_started",
             "last_reject_reason": "",
             "screen_size": None,
+            "cleanup_ok": True,
+            "cleanup_error": "",
         }
         self.events = []
         self.dropped = 0
@@ -140,7 +153,15 @@ class FakeArbiter:
         self.stops = []
         self.reject_handback = False
         self.token = 0
+        self.bindings = []
+        self.cancelled = []
         self.commits = []
+        self.retry_timeouts = []
+        self.reset_ime = None
+        self.legacy_snapshot = False
+
+    def set_handback_reset_ime_callback(self, callback):
+        self.reset_ime = callback
 
     def subscribe_events(self, *, replay=0):
         assert replay >= 0
@@ -159,18 +180,34 @@ class FakeArbiter:
         self.log.append("unsubscribe")
 
     def snapshot(self):
-        return self.data.copy()
+        data = self.data.copy()
+        if self.legacy_snapshot:
+            del data["cleanup_ok"], data["cleanup_error"]
+        return data
 
     def begin_launch_token(self):
         self.token += 1
         self.log.append(("token", self.token))
         return self.token
 
+    def bind_launch_workspace(self, token, workspace_id):
+        assert threading.current_thread() is not threading.main_thread()
+        self.bindings.append((token, workspace_id))
+        return self.token == token
+
+    def cancel_launch_token(self, token):
+        assert threading.current_thread() is threading.main_thread()
+        self.cancelled.append(token)
+        if token is None or self.token == token:
+            self.token += 1
+
     def attach_workspace(self, workspace_id, executor, *, display_str="", launch_token=None):
         self.executors.append(executor)
         assert self.attach_gate.wait(4)
         if launch_token != self.token:
-            return SimpleNamespace(ok=False, message="启动已取消")
+            return SimpleNamespace(ok=False, code="STOPPED", message="启动已取消")
+        if launch_token:
+            assert (launch_token, workspace_id) in self.bindings
         self.commits.append(launch_token)
         self.data.update(
             state="IDLE",
@@ -195,6 +232,8 @@ class FakeArbiter:
         self.log.append("handback")
         if self.reject_handback:
             return SimpleNamespace(ok=False, message="交还失败")
+        if self.reset_ime:
+            assert self.reset_ime(1.5) == (True, "")
         self.data.update(state="AGENT_RUNNING", generation=self.data["generation"] + 1, must_observe=True)
         return SimpleNamespace(ok=True)
 
@@ -206,11 +245,25 @@ class FakeArbiter:
             self.data.update(state="STOPPED", generation=self.data["generation"] + 1, stop_reason=reason)
             if self.executors:
                 self.executors[-1].close()
-            try:
-                self.wm.stop_all(reason)
-            except RuntimeError as exc:
-                return SimpleNamespace(ok=True, data={"cleanup_ok": False, "cleanup_error": str(exc)})
-        return SimpleNamespace(ok=True, data={"cleanup_ok": True})
+            return self._cleanup(reason)
+        return SimpleNamespace(ok=True, data=self.snapshot())
+
+    def retry_cleanup(self, *, timeout_sec):
+        assert threading.current_thread() is not threading.main_thread()
+        assert self.data["state"] == "STOPPED" and timeout_sec > 0
+        self.retry_timeouts.append(timeout_sec)
+        return self._cleanup("retry_cleanup", timeout_sec)
+
+    def _cleanup(self, reason, timeout_sec=None):
+        try:
+            result = self.wm.stop_all(reason, timeout_sec=timeout_sec)
+        except RuntimeError as exc:
+            self.data.update(cleanup_ok=False, cleanup_error=str(exc))
+        else:
+            self.data.update(
+                cleanup_ok=result.get("cleanup_ok", True), cleanup_error=result.get("cleanup_error", "")
+            )
+        return SimpleNamespace(ok=True, data=self.data.copy())
 
 
 class FakeX11Host(QObject):
@@ -788,6 +841,27 @@ def test_guard_notice_never_moves_or_scrolls_viewport(make_window, overlay, huma
             assert not bar.isVisible() and bar.maximum() == 0
 
 
+def test_ime_warning_floats_without_reflow_and_handback_resets_ime(make_window):
+    win, arb, wm, _ = make_window()
+    wm.ime_warning = "拼音输入法不可用，已回退英文输入"
+    assert arb.reset_ime == wm.reset_input_method_for_agent
+    view = win.viewport
+    before = view.geometry()
+    launch(win)
+    assert win.hud.notice.isVisible() and win.hud.notice.text() == wm.ime_warning
+    assert win.hud.layout().indexOf(win.hud.notice) == -1
+    assert view.geometry() == before
+    content = view.global_content_rect()
+    win.hud._expiry.start(1)
+    wait_for(lambda: not win.hud.notice.isVisible())
+    assert view.geometry() == before and view.global_content_rect() == content
+    win.hud.takeover.click()
+    wait_for(lambda: not view.blocked)
+    win.hud.handback.click()
+    wait_for(lambda: win.frame.state == State.AGENT_RUNNING)
+    assert wm.ime_resets == [1.5]
+
+
 def test_loading_then_exit_before_attach_and_retry(make_window):
     win, arb, wm, log = make_window()
     view = win.viewport
@@ -802,6 +876,7 @@ def test_loading_then_exit_before_attach_and_retry(make_window):
     assert view.parent_xid and not view.workspace_id
     wm.gate.set()
     wait_for(view.start.isEnabled)
+    assert arb.bindings == [(1, "ws-test")]
     assert view.welcome.isVisible() and view.error.isVisible()
     assert "Xephyr" in view.error.text() and "重试" in view.start.text()
     assert not arb.executors and wm.handle is None
@@ -829,16 +904,44 @@ def test_exit_during_attach_never_binds_dead_surface(make_window):
     assert win.viewport.start.isEnabled()
 
 
-def test_cancel_between_authorization_and_attach_never_commits(make_window):
+@pytest.mark.parametrize("close", [False, True])
+def test_cancel_between_authorization_and_attach_never_commits(make_window, monkeypatch, close):
     win, arb, wm, _ = make_window()
-    arb.attach_gate.clear()
-    win.viewport.start.click()
-    wait_for(lambda: bool(arb.executors))
-    win.hud.stop.click()
-    wait_for(lambda: bool(arb.stops))
-    assert win.viewport.parent_xid and win.viewport.blocked
-    arb.attach_gate.set()
-    wait_for(win.viewport.start.isEnabled)
+    # Park the launch after its last cancel check and occupy the only stop
+    # worker. The arbiter checks the token only after the GUI call returns.
+    entered = threading.Barrier(2, timeout=4)
+    resume = threading.Barrier(2, timeout=4)
+    allow_stop = threading.Event()
+    attach = arb.attach_workspace
+    responses = []
+
+    def delayed_attach(*args, **kwargs):
+        entered.wait()
+        resume.wait()
+        response = attach(*args, **kwargs)
+        responses.append(response)
+        return response
+
+    monkeypatch.setattr(arb, "attach_workspace", delayed_attach)
+    blocker = win.controller._emergency.submit(allow_stop.wait, 4)
+    try:
+        win.viewport.start.click()
+        entered.wait()
+        assert arb.bindings == [(1, "ws-test")]
+        if close:
+            win.close()
+        else:
+            win.hud.stop.click()
+        assert arb.cancelled == [1] and win.controller.stopping
+        assert win.viewport.parent_xid and win.viewport.blocked
+        resume.wait()
+        wait_for(lambda: not win.controller.starting)
+        assert not blocker.done() and not arb.stops
+        assert len(responses) == 1 and not responses[0].ok and responses[0].code == "STOPPED"
+    finally:
+        allow_stop.set()
+    wait_for((lambda: win.released) if close else win.viewport.start.isEnabled)
+    assert arb.stops == ["window_closed" if close else "ui_stop"]
     assert not arb.commits and arb.data["state"] == "STOPPED"
     assert arb.executors[0].closed and wm.handle is None
     assert not win.viewport.error.isVisible()
@@ -848,6 +951,8 @@ def test_attach_rejected_and_legacy_signature(make_window, monkeypatch):
     win, arb, wm, _ = make_window()
     original = arb.attach_workspace
     monkeypatch.setattr(arb, "begin_launch_token", None)
+    monkeypatch.setattr(arb, "bind_launch_workspace", None)
+    monkeypatch.setattr(arb, "cancel_launch_token", None)
 
     def legacy(workspace_id, executor, *, display_str):
         return original(workspace_id, executor, display_str=display_str, launch_token=arb.token)
@@ -899,13 +1004,169 @@ def test_cleanup_flag_alone_requires_retry_even_if_handle_cleared(make_window, m
 
     def cleanup(reason):
         response = stop(reason)
-        response.data["cleanup_ok"] = len(arb.stops) > 1
+        response.data["cleanup_ok"] = False
+        arb.data.update(cleanup_ok=False, cleanup_error="回收未确认")
         return response
 
     monkeypatch.setattr(arb, "emergency_stop", cleanup)
     win.close()
     wait_for(lambda: win.released)
-    assert wm.handle is None and arb.stops == ["window_closed", "window_closed"]
+    assert wm.handle is None and arb.stops == ["window_closed"]
+    assert len(arb.retry_timeouts) == 1 and 0 < arb.retry_timeouts[0] <= 8.0
+    assert arb.snapshot()["cleanup_ok"] and not win.controller.cleanup_error
+
+
+@pytest.mark.parametrize(
+    "reason,problem,detail",
+    [
+        ("handoff_timeout", "flag", "清理超时"),
+        ("handback_failed", "handle", "工作区仍在运行"),
+        ("xephyr_exited", "pids", "残留 PID 5678"),
+    ],
+)
+def test_external_stop_offers_cleanup_without_ui_future(make_window, reason, problem, detail):
+    win, arb, wm, log = make_window()
+    launch(win)
+    arb.executors[-1].close()
+    arb.data.update(state="STOPPED", stop_reason=reason, generation=2)
+    if problem != "handle":
+        wm.handle = None
+    if problem == "flag":
+        arb.data.update(cleanup_ok=False, cleanup_error=detail)
+    if problem == "pids":
+        wm.last_residual_pids = [5678]
+    assert not win.controller.can_start(arb.snapshot())
+    win.controller.publish()
+    assert not win.controller.stopping and not arb.stops
+    assert win.viewport.blocked and win.viewport.parent_xid and "release" not in log
+    assert not win.viewport.start.isEnabled() and win.hud.start.isHidden()
+    assert win.hud.stop.isVisible() and win.hud.stop.isEnabled()
+    assert win.hud.stop.text() == "重试清理" and detail in win.hud.stop.toolTip()
+    win.hud.stop.click()
+    wait_for(win.viewport.start.isEnabled)
+    assert len(arb.retry_timeouts) == 1 and 0 < arb.retry_timeouts[0] <= 8
+    assert not arb.stops and wm.handle is None and not wm.last_residual_pids
+    assert not win.controller.cleanup_error and win.hud.stop.isHidden()
+    assert win.hud.start.isVisible() and win.hud.start.isEnabled()
+    assert log.index("reaped") < log.index("release")
+    launch(win)
+
+
+def test_snapshot_recovery_reenables_start_only_when_all_residuals_are_gone(make_window):
+    win, arb, wm, _ = make_window()
+    arb.data.update(cleanup_ok=False, cleanup_error="进程回收失败")
+    wm.last_residual_pids = [6789]
+    wait_for(win.hud.stop.isVisible)
+    arb.data.update(cleanup_ok=True, cleanup_error="")
+    win.controller.publish()
+    assert "6789" in win.controller.cleanup_error
+    assert win.hud.stop.isEnabled() and not win.viewport.start.isEnabled()
+    wm.last_residual_pids = []
+    wait_for(win.viewport.start.isEnabled)
+    assert not win.controller.cleanup_error and win.hud.stop.isHidden()
+    assert not arb.retry_timeouts
+
+
+def test_legacy_future_only_error_survives_refresh_until_successful_cleanup(make_window, monkeypatch):
+    win, arb, wm, _ = make_window()
+    launch(win)
+    arb.legacy_snapshot = True
+    stop = wm.stop_all
+
+    def failed_retry(reason, *, timeout_sec):
+        stop(reason, timeout_sec=timeout_sec)
+        return {"cleanup_ok": False, "cleanup_error": "回收未确认"}
+
+    monkeypatch.setattr(arb, "retry_cleanup", None)
+    monkeypatch.setattr(wm, "stop_all", failed_retry)
+    win.hud.stop.click()
+    wait_for(lambda: not win.controller.stopping)
+    win.controller.publish(force=True)
+    assert win.hud.stop.isVisible() and win.hud.stop.text() == "重试清理"
+    assert not win.viewport.start.isEnabled() and "回收未确认" in win.controller.cleanup_error
+    monkeypatch.setattr(wm, "stop_all", stop)
+    win.hud.stop.click()
+    wait_for(win.viewport.start.isEnabled)
+    assert not win.controller.cleanup_error and not win.hud.notice.isVisible()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_close_retries_share_one_deadline_with_initial_stop(make_window, monkeypatch, legacy):
+    win, arb, wm, _ = make_window()
+    launch(win)
+    now = [100.0]
+    monkeypatch.setattr(controller, "monotonic", lambda: now[0])
+    original = wm.stop_all
+    wm.cleanup_failures = 2
+
+    def stop_all(reason, *, timeout_sec=None):
+        now[0] += 2.5
+        return original(reason, timeout_sec=timeout_sec)
+
+    monkeypatch.setattr(wm, "stop_all", stop_all)
+    if legacy:
+        monkeypatch.setattr(arb, "retry_cleanup", None)
+        arb.legacy_snapshot = True
+    win.close()
+    wait_for(lambda: win.released)
+    assert wm.cleanup_timeouts == [None, 5.5, 3.0]
+    assert arb.retry_timeouts == ([] if legacy else [5.5, 3.0])
+    assert not win.controller.cleanup_error
+
+
+def test_close_during_cleanup_does_not_reset_expired_budget(make_window, monkeypatch):
+    win, arb, wm, _ = make_window()
+    arb.data.update(cleanup_ok=False, cleanup_error="待回收")
+    win.controller.publish()
+    gate = threading.Event()
+    original = arb.retry_cleanup
+    now = [100.0]
+    monkeypatch.setattr(controller, "monotonic", lambda: now[0])
+    wm.cleanup_failures = 1
+
+    def retry(*, timeout_sec):
+        response = original(timeout_sec=timeout_sec)
+        assert gate.wait(4)
+        return response
+
+    monkeypatch.setattr(arb, "retry_cleanup", retry)
+    try:
+        win.hud.stop.click()
+        wait_for(lambda: bool(arb.retry_timeouts))
+        now[0] += 7
+        win.close()
+        now[0] += 1
+    finally:
+        gate.set()
+    wait_for(lambda: win._cleanup_warning is not None)
+    assert arb.retry_timeouts == [8.0] and not arb.stops
+    assert "已重试" not in win._cleanup_warning.text()
+    win._cleanup_warning.accept()
+    wait_for(lambda: win.released)
+
+
+def test_close_bounds_even_a_stuck_legacy_cleanup(make_window, monkeypatch):
+    win, arb, wm, _ = make_window()
+    wm.last_residual_pids = [4321]
+    gate = threading.Event()
+    entered = threading.Event()
+    monkeypatch.setattr(controller, "CLEANUP_TIMEOUT_SEC", 0.15)
+    monkeypatch.setattr(arb, "retry_cleanup", None)
+
+    def stuck(reason):
+        entered.set()
+        gate.wait(4)
+
+    monkeypatch.setattr(wm, "stop_all", stuck)
+    try:
+        win.close()
+        wait_for(lambda: win._cleanup_warning is not None, timeout=1000)
+        assert entered.is_set() and not win.released
+        assert "清理超时" in win._cleanup_warning.text() and "4321" in win._cleanup_warning.text()
+        win._cleanup_warning.accept()
+        wait_for(lambda: win.released)
+    finally:
+        gate.set()
 
 
 def test_hotkey_grab_follows_launch_and_stop(make_window):
@@ -1039,8 +1300,6 @@ def test_failed_stop_keeps_parent_and_allows_manual_cleanup(make_window):
 
 
 def test_title_drag_uses_system_move_then_manual_fallback(make_window, monkeypatch):
-    from PySide6.QtCore import QPoint
-
     win, _, _, _ = make_window()
     origin = win.pos()
     point = QPoint(250, 24)
@@ -1058,3 +1317,104 @@ def test_title_drag_uses_system_move_then_manual_fallback(make_window, monkeypat
         QTest.mouseRelease(win.hud, Qt.MouseButton.LeftButton, pos=point + delta)
         assert win.pos() == expected
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("glass", [False, True])
+def test_resize_strips_exclude_buttons_and_workspace(make_window, monkeypatch, glass):
+    if glass:
+        monkeypatch.setattr(codex_window, "QGuiApplication", SimpleNamespace(platformName=lambda: "xcb"))
+    win, _, _, _ = make_window(overlay_enabled=glass)
+    assert win.centralWidget().glass == glass
+    launch(win)
+    w, h = win.width(), win.height()
+    assert win._resize_edges(QPoint(7, 7)) == Qt.Edge.LeftEdge | Qt.Edge.TopEdge
+    assert win._resize_edges(QPoint(w - 8, h - 8)) == Qt.Edge.RightEdge | Qt.Edge.BottomEdge
+    for pos in (QPoint(8, 8), QPoint(w - 9, h - 9), QPoint(-1, 10), QPoint(20, h)):
+        assert not win._resize_edges(pos)
+    for widget in (win.viewport, win.hud.close_dot, win.hud.minimize_dot, *win.hud.buttons):
+        if widget.isVisible():
+            for point in (widget.rect().topLeft(), widget.rect().bottomRight()):
+                assert not win._resize_edges(widget.mapTo(win, point))
+    for show in (win.showMaximized, win.showFullScreen):
+        show()
+        assert not win._resize_edges(QPoint(7, 7))
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_eight_way_resize_dispatch_and_fixed_surface(make_window, monkeypatch, native):
+    win, arb, wm, log = make_window(overlay_enabled=False)
+    win.setGeometry(26, 28, 680, 500)
+    launch(win)
+    initial = win.geometry()
+    width, height = initial.width(), initial.height()
+    surface = win.viewport.surface
+    embedded = int(surface.winId()), surface.size(), win.viewport.resolution
+    calls = []
+
+    def resize(edges):
+        calls.append(edges)
+        return native
+
+    monkeypatch.setattr(win.windowHandle(), "startSystemResize", resize)
+    left, right, top, bottom = Qt.Edge.LeftEdge, Qt.Edge.RightEdge, Qt.Edge.TopEdge, Qt.Edge.BottomEdge
+    cursor = Qt.CursorShape
+    for edges, shape in [
+        (left, cursor.SizeHorCursor),
+        (right, cursor.SizeHorCursor),
+        (top, cursor.SizeVerCursor),
+        (bottom, cursor.SizeVerCursor),
+        (left | top, cursor.SizeFDiagCursor),
+        (right | top, cursor.SizeBDiagCursor),
+        (left | bottom, cursor.SizeBDiagCursor),
+        (right | bottom, cursor.SizeFDiagCursor),
+    ]:
+        win.setGeometry(initial)
+        x = 5 if edges & left else width - 5 if edges & right else width // 2
+        y = 5 if edges & top else height - 5 if edges & bottom else height // 2
+        point = QPoint(x, y)
+        assert win._resize_edges(point) == edges
+        # The virtual desktop at DPR 2 can be smaller than our minimum
+        # window width. Dispatch via QWindow even for off-desktop edges.
+        target = win.windowHandle()
+        QTest.mouseMove(target, point)
+        assert win.cursor().shape() == shape
+        QTest.mousePress(target, Qt.MouseButton.LeftButton, pos=point)
+        assert calls == [edges] and win.hud._drag_offset is None
+        calls.clear()
+        delta = QPoint(11 if edges & left else -11, 13 if edges & top else -13)
+        destination = target.mapToGlobal(point + delta)
+        QTest.mouseMove(target, point + delta)
+        QTest.mouseRelease(target, Qt.MouseButton.LeftButton, pos=target.mapFromGlobal(destination))
+        expected = initial.adjusted(
+            11 if edges & left else 0,
+            13 if edges & top else 0,
+            -11 if edges & right else 0,
+            -13 if edges & bottom else 0,
+        )
+        assert win.geometry() == (initial if native else expected)
+        assert win._resize_drag is None
+        QTest.mouseMove(target, QPoint(200, 24))
+        assert win.cursor().shape() == cursor.ArrowCursor
+        assert (int(surface.winId()), surface.size(), win.viewport.resolution) == embedded
+    assert wm.handle and (wm.handle.screen_width, wm.handle.screen_height) == (1024, 680)
+    assert log.count(("parent", 1024, 680)) == 1 and not arb.takes and not arb.stops
+
+
+def test_manual_resize_clamps_size_and_anchors_opposite_corner(make_window, monkeypatch):
+    win, _, _, _ = make_window(overlay_enabled=False)
+    win.setMinimumSize(550, 420)
+    win.setGeometry(40, 40, 700, 510)
+    monkeypatch.setattr(win.windowHandle(), "startSystemResize", None)
+    for top_left in (True, False):
+        initial = win.geometry()
+        point = QPoint(5, 5) if top_left else win.rect().bottomRight() - QPoint(4, 4)
+        delta = QPoint(300, 200) if top_left else QPoint(-300, -200)
+        QTest.mousePress(win, Qt.MouseButton.LeftButton, pos=point)
+        QTest.mouseMove(win, point + delta)
+        QTest.mouseRelease(win, Qt.MouseButton.LeftButton, pos=point + delta)
+        assert win.size() == win.minimumSize()
+        if top_left:
+            assert win.geometry().bottomRight() == initial.bottomRight()
+        else:
+            assert win.geometry().topLeft() == initial.topLeft()
+        win.setGeometry(initial)
