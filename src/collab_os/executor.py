@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import inspect
 import io
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
-from typing import Protocol
+from collections.abc import Callable
+from concurrent.futures import Future
+from typing import Any, Protocol
 
 from PIL import Image
 
@@ -39,6 +43,7 @@ class DesktopExecutor(Protocol):
 
 # 模块级锁：仅在 python-xlib 握手读取 XAUTHORITY 的微秒级窗口内保护环境变量，绝不外泄给主桌面。
 _XAUTH_ENV_LOCK = threading.Lock()
+_IO_TIMEOUT_SEC = 0.35
 
 # 需要强制释放的修饰键 KeySym 列表
 _MODIFIER_KEYSYMS = (
@@ -51,6 +56,30 @@ _MODIFIER_KEYSYMS = (
     "Super_L",
     "Super_R",
 )
+
+
+def _pressed_keys(keymap: list[int]) -> set[int]:
+    """XQueryKeymap 按低位到高位排列，0–7 是 X11 保留键码。"""
+    if len(keymap) != 32:
+        raise DisplayUnavailableError("X11 返回的按键位图长度异常")
+    return {code for code in range(8, 256) if keymap[code // 8] & (1 << (code % 8))}
+
+
+def _bounded_call(call: Callable[[], Any], timeout: float) -> Any:
+    """限制调用者等待的总时长，超时后允许急停线程独立回收进程组。"""
+    deadline = time.monotonic() + timeout
+    if timeout <= 0:
+        raise TimeoutError("工作区操作已超时")
+    result = Future()
+
+    def run() -> None:
+        try:
+            result.set_result(call())
+        except Exception as exc:  # noqa: BLE001 - 原样传回调用线程
+            result.set_exception(exc)
+
+    threading.Thread(target=run, name="workspace-io", daemon=True).start()
+    return result.result(timeout=max(0.0, deadline - time.monotonic()))
 
 
 class GuardedX11Executor:
@@ -114,11 +143,14 @@ class GuardedX11Executor:
 
     def _drop_display(self) -> None:
         if self._dpy is not None:
+            from Xlib.error import ConnectionClosedError, DisplayError, XError
+
             try:
                 self._dpy.close()
-            except Exception:
-                pass
-            self._dpy = None
+            except (OSError, ConnectionClosedError, DisplayError, XError):
+                pass  # X11 已断开
+            finally:
+                self._dpy = None
 
     def capture(self) -> tuple[bytes, int, int]:
         """直接从工作区 X11 根窗口读取 ZPixmap 并编码为 PNG。"""
@@ -263,32 +295,76 @@ class GuardedX11Executor:
                 self._drop_display()
                 raise DisplayUnavailableError(f"工作区 {self._display_str} 按键失败: {exc}") from exc
 
-    def release_all_keys(self) -> None:
-        """在锁外兜底释放所有常见修饰键与鼠标键，避免中断造成粘滞按键。"""
-        with self._io_lock:
-            if self._closed:
-                return
+    def _locked_io(self, operation: Callable[[], None], timeout_sec: float | None) -> None:
+        timeout = _IO_TIMEOUT_SEC if timeout_sec is None else max(0.0, timeout_sec)
+        deadline = time.monotonic() + timeout
+
+        def run() -> None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._io_lock.acquire(timeout=remaining):
+                raise TimeoutError("等待工作区显示锁超时")
             try:
-                from Xlib import XK, X
-                from Xlib.ext import xtest
+                operation()
+            finally:
+                self._io_lock.release()
 
-                dpy = self._ensure_display()
-                for sym_name in _MODIFIER_KEYSYMS:
-                    keysym = XK.string_to_keysym(sym_name)
-                    keycode = dpy.keysym_to_keycode(keysym)
-                    if keycode:
-                        xtest.fake_input(dpy, X.KeyRelease, detail=keycode)
-                for btn in (1, 2, 3):
-                    xtest.fake_input(dpy, X.ButtonRelease, detail=btn)
-                dpy.sync()
-            except Exception:
-                # 工作区可能已退出，释键失败不抛出次生异常
-                self._drop_display()
+        # 锁和 Xlib 请求共用一个截止时间。超时时由原线程持锁直到 I/O 真正退出。
+        _bounded_call(run, timeout)
 
-    def close(self) -> None:
-        with self._io_lock:
-            self._closed = True
+    def release_all_keys(self, *, timeout_sec: float | None = None) -> None:
+        """同步释放所有按下的键及鼠标按钮。交接方必须能区分成功和显示故障。"""
+        self._locked_io(self._release_keys_locked, timeout_sec)
+
+    def _release_keys_locked(self) -> None:
+        try:
+            from Xlib import XK, X
+            from Xlib.ext import xtest
+
+            dpy = self._ensure_display()
+            keys = _pressed_keys(dpy.query_keymap())
+            for name in _MODIFIER_KEYSYMS:
+                code = dpy.keysym_to_keycode(XK.string_to_keysym(name))
+                if code and 8 <= code <= 255:
+                    keys.add(code)
+            for code in sorted(keys):
+                xtest.fake_input(dpy, X.KeyRelease, detail=code)
+            for btn in (1, 2, 3):
+                xtest.fake_input(dpy, X.ButtonRelease, detail=btn)
+            dpy.sync()
+            remaining = _pressed_keys(dpy.query_keymap())
+            if remaining:
+                raise DisplayUnavailableError(f"工作区按键仍未释放: {sorted(remaining)}")
+        except (DisplayUnavailableError, TimeoutError):
+            raise
+        except Exception as exc:
             self._drop_display()
+            raise DisplayUnavailableError(f"工作区 {self._display_str} 释键失败: {exc}") from exc
+
+    def close(self, *, timeout_sec: float | None = None) -> None:
+        # python-xlib 会在 select() 中等回复。必须先唤醒持锁的 get_image，再尝试获取锁。
+        self._closed = True
+        sock = getattr(getattr(self._dpy, "display", None), "socket", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # 另一线程已断开
+        self._locked_io(self._drop_display, timeout_sec)
+
+
+def _executor_io(method: Callable[..., None], timeout: float) -> None:
+    """原生 X11 方法自行限时。兼容无参旧接口，并限制不遵守 timeout 的第三方实现。"""
+    if getattr(method, "__func__", None) in (GuardedX11Executor.release_all_keys, GuardedX11Executor.close):
+        method(timeout_sec=timeout)
+        return
+
+    def invoke() -> None:
+        if "timeout_sec" in inspect.signature(method).parameters:
+            method(timeout_sec=timeout)
+        else:
+            method()
+
+    _bounded_call(invoke, timeout)
 
 
 class FakeExecutor:

@@ -19,7 +19,7 @@ from collab_os.executor import FakeExecutor
 def services(monkeypatch):
     manager = Mock()
     manager.start_workspace.return_value = SimpleNamespace(
-        workspace_id="ws-cli", display_str=":99", xauth_path="/test/Xauthority"
+        workspace_id="ws-cli", display_str=":99", xauth_path="/test/Xauthority", exited=threading.Event()
     )
     manager.stop_all.return_value = {}
     server = Mock(endpoint_url="http://127.0.0.1:18765/mcp")
@@ -140,3 +140,34 @@ def test_missing_qt_is_actionable_and_other_import_errors_propagate(monkeypatch,
         stderr = capsys.readouterr().err
         assert "PySide6-Essentials" in stderr and "--ui tk" in stderr
     services.server.stop.assert_called_once_with()
+
+
+@pytest.mark.parametrize("when", ["before", "during", "after"])
+def test_headless_early_xephyr_exit_cannot_report_ready(services, monkeypatch, capsys, when):
+    handle = services.manager.start_workspace.return_value
+    attach = app.ControlArbiter.attach_workspace
+
+    def race(arbiter, *args, **kwargs):
+        if when == "during":
+            services.manager._on_xephyr_exit("xephyr_exited", workspace_id=handle.workspace_id)
+        result = attach(arbiter, *args, **kwargs)
+        if when == "after":
+            handle.exited.set()
+        return result
+
+    if when == "before":
+        handle.exited.set()
+    monkeypatch.setattr(app.ControlArbiter, "attach_workspace", race)
+    assert app.main(["--headless"]) == 1
+    output = capsys.readouterr()
+    assert "无控制窗模式就绪" not in output.out and "启动失败" in output.err
+    services.manager.stop_all.assert_called_once()
+    services.server.stop.assert_called_once()
+
+
+def test_self_test_fails_on_cleanup_error_even_without_residual_pids(services, capsys):
+    services.manager.last_residual_pids = []
+    services.manager.stop_all.side_effect = OSError("cleanup failed")
+    assert app.main(["--self-test"]) == 1
+    assert "cleanup failed" in capsys.readouterr().err
+    services.server.start.assert_not_called()

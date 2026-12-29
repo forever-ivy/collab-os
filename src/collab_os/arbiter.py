@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import inspect
+import logging
 import os
 import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import islice
-from typing import Any, Callable
+from typing import Any
 
-from .executor import DesktopExecutor, DisplayUnavailableError
+from .executor import (
+    DesktopExecutor,
+    DisplayUnavailableError,
+    _bounded_call,
+    _executor_io,
+)
 from .models import (
     ControlState,
     ErrorCode,
@@ -23,6 +31,8 @@ from .models import (
     normalize_key,
     validate_short_text,
 )
+
+_STOP_IO_TIMEOUT = 0.35
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +79,10 @@ class ControlArbiter:
         self._last_reject_reason: str = ""
         self._last_capture_size: tuple[int, int] | None = None
         self._executor: DesktopExecutor | None = None
+        self._launch_serial = 0
+        self._launch_token: int | None = None
+        self._returning = False
+        self._cleanup_info: dict[str, Any] | None = {"cleanup_ok": True, "residual_pids": []}
 
         # 保留原始截图尺寸，迟到请求也能关联到签发时的画面。
         self._view_history: dict[str, tuple[str, int, int, int]] = {}
@@ -182,9 +196,12 @@ class ControlArbiter:
         with self._log_lock:
             self._events.append(rec)
             if self._log_path:
-                os.makedirs(os.path.dirname(os.path.abspath(self._log_path)), exist_ok=True)
-                with open(self._log_path, "a", encoding="utf-8") as fp:
-                    fp.write(rec.to_json() + "\n")
+                try:
+                    os.makedirs(os.path.dirname(os.path.abspath(self._log_path)), exist_ok=True)
+                    with open(self._log_path, "a", encoding="utf-8") as fp:
+                        fp.write(rec.to_json() + "\n")
+                except OSError as exc:
+                    logging.getLogger(__name__).error("审计日志写入失败，已保留内存记录：%s", exc)
 
     def recent_events(self, limit: int = 100) -> list[EventRecord]:
         with self._log_lock:
@@ -208,15 +225,27 @@ class ControlArbiter:
                 "screen_size": list(self._last_capture_size) if self._last_capture_size else None,
             }
 
+    def begin_launch_token(self) -> int:
+        """新启动替代旧启动，急停与挂载在同一把条件锁下消费令牌。"""
+        with self._cond:
+            self._launch_serial += 1
+            self._launch_token = self._launch_serial
+            return self._launch_serial
+
     def attach_workspace(
         self,
         workspace_id: str,
         executor: DesktopExecutor,
         *,
         display_str: str = "",
+        launch_token: int | None = None,
     ) -> ToolResponse:
         """将已就绪的新工作区与执行器挂载到仲裁器，进入 IDLE 状态。"""
         with self._cond:
+            if launch_token is not None and (
+                launch_token != self._launch_token or self._state != ControlState.STOPPED
+            ):
+                return ToolResponse(False, ErrorCode.STOPPED, self._state, self._generation, "启动已取消或过期")
             if self._state != ControlState.STOPPED:
                 return ToolResponse(
                     ok=False,
@@ -225,6 +254,7 @@ class ControlArbiter:
                     generation=self._generation,
                     message="已有活动工作区，请先急停后再启动新工作区",
                 )
+            self._launch_token = None
             self._workspace_id = workspace_id
             self._display_str = display_str
             self._executor = executor
@@ -675,13 +705,13 @@ class ControlArbiter:
             runner(executor)
         except DisplayUnavailableError as exc:
             exec_error = (ErrorCode.DISPLAY_UNAVAILABLE, str(exc))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 执行器故障统一转为工具响应
             exec_error = (ErrorCode.INTERNAL_ERROR, f"执行 {op_name} 异常: {exc}")
         finally:
             try:
-                executor.release_all_keys()
-            except Exception:
-                pass
+                _executor_io(executor.release_all_keys, _STOP_IO_TIMEOUT)
+            except Exception as exc:  # noqa: BLE001 - 任何执行器错误都必须继续清槽并唤醒等待者
+                logging.getLogger(__name__).warning("动作收尾释键失败：%s", exc)
             with self._cond:
                 if self._workspace_id == op_ws and self._inflight_op_id == op_id:
                     self._inflight_op_id = None
@@ -790,12 +820,19 @@ class ControlArbiter:
                     if self._state == ControlState.HUMAN_CONTROL and self._generation == pending_gen + 1:
                         return ToolResponse(True, ErrorCode.OK, self._state, self._generation, "人工可操作")
                     timed_out = self._stop_reason == "handoff_timeout" and self._generation == pending_gen + 1
+                    if timed_out:
+                        # 发起者可能先超时。给并发接管者返回同一轮的回收结果。
+                        self._cond.wait_for(
+                            lambda: self._cleanup_info is not None or self._generation != pending_gen + 1,
+                            timeout=_STOP_IO_TIMEOUT,
+                        )
                     return ToolResponse(
                         ok=False,
                         code=ErrorCode.HANDOFF_TIMEOUT if timed_out else ErrorCode.STOPPED,
                         state=self._state,
                         generation=self._generation,
                         message="等待交接期间工作区已停止",
+                        data=self._stop_data_locked() if timed_out and self._generation == pending_gen + 1 else {},
                     )
                 self._publish_locked("takeover_pending_drained", "takeover", "drained", reason=reason)
 
@@ -819,55 +856,14 @@ class ControlArbiter:
             detail=reason,
         )
 
-        # 锁外兜底释放按键
-        if executor is not None:
-            try:
-                executor.release_all_keys()
-            except Exception:
-                pass
-
-        # 二次拿锁确认未在释键期间发生急停，随后递增代次并开放人工操作
-        with self._cond:
-            if self._state != ControlState.HANDOFF_PENDING or self._generation != pending_gen:
-                code = ErrorCode.STOPPED if self._state == ControlState.STOPPED else ErrorCode.INVALID_STATE
-                if self._stop_reason == "handoff_timeout" and self._generation == pending_gen + 1:
-                    code = ErrorCode.HANDOFF_TIMEOUT
-                return ToolResponse(
-                    ok=False,
-                    code=code,
-                    state=self._state,
-                    generation=self._generation,
-                    message="释键期间工作区状态已变更",
-                )
-            self._generation += 1
-            self._latest_view_id = None
-            self._view_consumed = False
-            self._must_observe = True
-            self._state = ControlState.HUMAN_CONTROL
-            self._publish_locked("takeover_ready", "takeover", "ready", reason=reason)
-            new_gen = self._generation
-            self._cond.notify_all()
-
-        self._emit_event(
-            event="takeover_ready",
-            code=ErrorCode.OK,
-            state=ControlState.HUMAN_CONTROL,
-            generation=new_gen,
-            workspace_id=ws_id,
-            detail=reason,
-        )
-        return ToolResponse(
-            ok=True,
-            code=ErrorCode.OK,
-            state=ControlState.HUMAN_CONTROL,
-            generation=new_gen,
-            message="人工可操作（在途动作已收尾并释放按键）",
+        return self._complete_handoff(
+            ControlState.HANDOFF_PENDING, ws_id, pending_gen, executor, deadline, reason
         )
 
     def handback(self) -> ToolResponse:
-        """人工点击“交还控制权”：递增代次、清空旧编号并强制 Agent 先重新 observe。"""
+        """释键和复核完成前保持人工态，拒绝所有智能体读写。"""
+        deadline = time.monotonic() + self._handoff_timeout_sec
         with self._cond:
-            ws_id = self._workspace_id
             if self._state != ControlState.HUMAN_CONTROL:
                 return ToolResponse(
                     ok=False,
@@ -876,41 +872,114 @@ class ControlArbiter:
                     generation=self._generation,
                     message=f"当前状态 {self._state.value} 不能交还，需处于 HUMAN_CONTROL",
                 )
-            self._generation += 1
-            self._latest_view_id = None
-            self._view_consumed = False
-            self._must_observe = True
-            self._state = ControlState.AGENT_RUNNING
-            self._publish_locked("handback", "handback", "done")
-            new_gen = self._generation
-            self._cond.notify_all()
+            if self._returning:
+                return ToolResponse(False, ErrorCode.BUSY, self._state, self._generation, "正在交还控制权")
+            self._returning = True
+            ws_id, gen, executor = self._workspace_id, self._generation, self._executor
+        return self._complete_handoff(ControlState.HUMAN_CONTROL, ws_id, gen, executor, deadline)
+
+    def _complete_handoff(
+        self,
+        expected: ControlState,
+        ws_id: str,
+        gen: int,
+        executor: DesktopExecutor | None,
+        deadline: float,
+        reason: str = "",
+    ) -> ToolResponse:
+        """接管和交还共享锁外释键及锁内二次校验。过时结果不能提交，也不能急停新工作区。"""
+        takeover = expected == ControlState.HANDOFF_PENDING
+        target = ControlState.HUMAN_CONTROL if takeover else ControlState.AGENT_RUNNING
+        event = "takeover_ready" if takeover else "handback"
+        failure = None
+        try:
+            if executor is None:
+                raise DisplayUnavailableError("工作区执行器不可用")
+            _executor_io(executor.release_all_keys, deadline - time.monotonic())
+        except TimeoutError:
+            failure = ErrorCode.HANDOFF_TIMEOUT
+        except DisplayUnavailableError:
+            failure = ErrorCode.DISPLAY_UNAVAILABLE
+        except Exception:  # noqa: BLE001 - 未知释键故障同样必须关闭写入口
+            failure = ErrorCode.INTERNAL_ERROR
+
+        with self._cond:
+            if self._state != expected or self._workspace_id != ws_id or self._generation != gen:
+                code = ErrorCode.STOPPED if self._state == ControlState.STOPPED else ErrorCode.INVALID_STATE
+                if self._stop_reason == "handoff_timeout" and self._generation == gen + 1:
+                    code = ErrorCode.HANDOFF_TIMEOUT
+                return ToolResponse(False, code, self._state, self._generation, "释键期间工作区状态已变更")
+            if time.monotonic() >= deadline:
+                failure = ErrorCode.HANDOFF_TIMEOUT
+            if failure:
+                timeout = failure == ErrorCode.HANDOFF_TIMEOUT
+                stop = self._begin_stop_locked("handoff_timeout" if timeout else "release_failed")
+            else:
+                self._returning = False
+                self._generation += 1
+                self._latest_view_id = None
+                self._view_consumed = False
+                self._must_observe = True
+                self._state = target
+                if takeover:
+                    self._publish_locked(event, "takeover", "ready", reason=reason)
+                else:
+                    self._publish_locked(event, "handback", "done")
+                new_gen = self._generation
+                self._cond.notify_all()
+
+        if failure:
+            stopped = self._finish_stop(stop, release_failed=True)
+            message = "交接释键超时，已急停" if timeout else "无法确认按键已释放，已急停"
+            return ToolResponse(False, failure, stopped.state, stopped.generation, message, stopped.data)
 
         self._emit_event(
-            event="handback",
+            event=event,
             code=ErrorCode.OK,
-            state=ControlState.AGENT_RUNNING,
+            state=target,
             generation=new_gen,
             workspace_id=ws_id,
-            detail="must_observe=True",
+            detail=reason if takeover else "must_observe=True",
         )
         return ToolResponse(
             ok=True,
             code=ErrorCode.OK,
-            state=ControlState.AGENT_RUNNING,
+            state=target,
             generation=new_gen,
-            message="已交还控制权，Agent 必须先重新 observe",
+            message="人工可操作（在途动作已收尾并释放按键）" if takeover else "已交还控制权，Agent 必须先重新 observe",
         )
 
-    def emergency_stop(self, reason: str = "ui_stop") -> ToolResponse:
+    def _stop_data_locked(self) -> dict[str, Any]:
+        info = self._cleanup_info
+        if info is None:
+            info = {"cleanup_ok": False, "cleanup_error": "工作区仍在回收中", "residual_pids": []}
+        return {"stop_reason": self._stop_reason, **info, "residual_pids": list(info["residual_pids"])}
+
+    def emergency_stop(
+        self, reason: str = "emergency_stop", *, workspace_id: str | None = None
+    ) -> ToolResponse:
         """急停或异常退出：锁内立刻关入口、递增代次、唤醒全部等待者；锁外关闭执行器并回收进程组。"""
         with self._cond:
+            if (
+                workspace_id is not None
+                and self._state != ControlState.STOPPED
+                and workspace_id != self._workspace_id
+            ):
+                return ToolResponse(
+                    False, ErrorCode.STALE_GENERATION, self._state, self._generation,
+                    "已忽略旧工作区的退出通知",
+                    {"cleanup_ok": False, "residual_pids": [], "cleanup_error": "工作区已切换"},
+                )
+            self._launch_token = None
             if self._state == ControlState.STOPPED:
+                self._cond.notify_all()
                 return ToolResponse(
                     ok=True,
                     code=ErrorCode.STOPPED,
                     state=self._state,
                     generation=self._generation,
                     message=f"工作区已处于停止状态（原因：{self._stop_reason}）",
+                    data=self._stop_data_locked(),
                 )
             stop_context = self._begin_stop_locked(reason)
         return self._finish_stop(stop_context)
@@ -918,6 +987,9 @@ class ControlArbiter:
     def _begin_stop_locked(self, reason: str) -> _StopContext:
         """只关入口并唤醒等待者，调用方必须退出最外层条件锁再清理。"""
         self._state = ControlState.STOPPED
+        self._launch_token = None
+        self._returning = False
+        self._cleanup_info = None
         self._generation += 1
         self._latest_view_id = None
         self._view_consumed = False
@@ -931,33 +1003,68 @@ class ControlArbiter:
         self._cond.notify_all()
         return context
 
-    def _finish_stop(self, stop_context: _StopContext) -> ToolResponse:
+    def _finish_stop(self, stop_context: _StopContext, *, release_failed: bool = False) -> ToolResponse:
         """锁外关闭原工作区执行器、回收进程并写审计。"""
         executor = stop_context.executor
         reason = stop_context.reason
         ws_id = stop_context.workspace_id
         stop_gen = stop_context.generation
-        if executor is not None:
+        errors: list[str] = []
+
+        def attempt(method: Callable[..., None], label: str) -> bool:
             try:
-                executor.release_all_keys()
-            except Exception:
-                pass
-            try:
-                executor.close()
-            except Exception:
-                pass
+                _executor_io(method, _STOP_IO_TIMEOUT)
+                return True
+            except Exception as exc:  # noqa: BLE001 - 仍需继续回收进程组
+                errors.append(f"{label}失败: {str(exc) or type(exc).__name__}")
+                return False
+
+        # 已超时的交接不能再排队释键。先回收 Xephyr，唤醒阻塞的 Xlib，再收尾关闭。
+        force = release_failed or reason == "handoff_timeout"
+        if executor is not None and not force:
+            if reason != "xephyr_exited":
+                force = not attempt(executor.release_all_keys, "释键")
+            if not force:
+                force = not attempt(executor.close, "关闭执行器")
 
         cleanup_info: dict[str, Any] = {}
-        if stop_context.cleanup is not None:
+        cleanup = stop_context.cleanup
+        if cleanup is not None:
             try:
-                cleanup_info = stop_context.cleanup(reason) or {}
-            except Exception as exc:
-                cleanup_info = {"cleanup_error": str(exc)}
+                # 兼容旧版单参数回调。受管的五个进程组各有两段 1.5s 的退出等待。
+                kwargs = {}
+                if force and "force_xephyr" in inspect.signature(cleanup).parameters:
+                    kwargs["force_xephyr"] = True
+                cleanup_info = dict(_bounded_call(lambda: cleanup(reason, **kwargs), 20.0) or {})
+            except Exception as exc:  # noqa: BLE001 - 对外回报清理失败，包括外部回调的异常
+                errors.append(str(exc) or type(exc).__name__)
+        if executor is not None and force:
+            attempt(executor.close, "关闭执行器")
+
+        reported = cleanup_info.get("residual_pids", [])
+        if isinstance(reported, (list, tuple)) and all(type(pid) is int for pid in reported):
+            residual = list(reported)
+        else:
+            residual = []
+            errors.append("清理回调返回了无效的残留进程列表")
+        if cleanup_info.get("cleanup_error"):
+            errors.append(str(cleanup_info["cleanup_error"]))
+        if residual:
+            errors.append(f"残留受管进程: {residual}")
+        if cleanup_info.get("cleanup_ok") is False and not errors:
+            errors.append("工作区回收未完成")
+        cleanup_info.update(cleanup_ok=not errors, residual_pids=residual)
+        if errors:
+            cleanup_info["cleanup_error"] = "；".join(errors)
 
         with self._cond:
+            if self._generation == stop_gen:
+                self._cleanup_info = cleanup_info
             self._publish_locked(
-                "emergency_stop", "stop", "done", ErrorCode.STOPPED, workspace_id=ws_id, reason=reason
+                "emergency_stop", "stop", "failed" if errors else "done",
+                ErrorCode.STOPPED, workspace_id=ws_id, reason=reason
             )
+            self._cond.notify_all()
         self._emit_event(
             event="emergency_stop",
             code=ErrorCode.STOPPED,
@@ -971,6 +1078,6 @@ class ControlArbiter:
             code=ErrorCode.STOPPED,
             state=ControlState.STOPPED,
             generation=stop_gen,
-            message=f"已触发急停并回收工作区（原因：{reason}）",
-            data={"stop_reason": reason, **cleanup_info},
+            message="已急停，工作区清理未完成" if errors else f"已触发急停并回收工作区（原因：{reason}）",
+            data={"stop_reason": reason, **cleanup_info, "residual_pids": list(residual)},
         )

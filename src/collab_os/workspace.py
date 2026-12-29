@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import re
@@ -14,8 +15,9 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass
-from typing import Callable
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
 
 from .models import ProcessRecord, WorkspaceConfig
 
@@ -45,6 +47,7 @@ class WorkspaceHandle:
     screen_width: int
     screen_height: int
     parent_xid: int | None = None
+    exited: threading.Event = field(default_factory=threading.Event)
 
 
 def _system_process_env(base: dict[str, str] | None = None) -> dict[str, str]:
@@ -116,7 +119,7 @@ class WorkspaceManager:
     def __init__(
         self,
         config: WorkspaceConfig | None = None,
-        on_xephyr_exit: Callable[[str], None] | None = None,
+        on_xephyr_exit: Callable[..., object] | None = None,
         host_display: str | None = None,
         host_xauthority: str | None = None,
     ) -> None:
@@ -129,7 +132,6 @@ class WorkspaceManager:
         self._stopping = threading.Event()
         self._handle: WorkspaceHandle | None = None
         self._managed: list[_ManagedProc] = []
-        self._log_files: list[object] = []
         self._watchdog_thread: threading.Thread | None = None
         self._last_residual_pids: list[int] = []
         self._last_exit_statuses: dict[str, int | None] = {}
@@ -161,6 +163,10 @@ class WorkspaceManager:
         env["DISPLAY"] = display_str
         env["XAUTHORITY"] = xauth_path
         env["XDG_RUNTIME_DIR"] = runtime_dir
+        # Mousepad 会同时从配置和数据目录恢复会话，独立、自检与嵌入模式都必须隔离。
+        for name, subdir in (("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data")):
+            env[name] = os.path.join(runtime_dir, subdir)
+            os.makedirs(env[name], mode=0o700, exist_ok=True)
         env.setdefault("LANG", "C.UTF-8")
         env.setdefault("LC_ALL", "C.UTF-8")
         # 清空宿主 D-Bus 与会话管理器地址，避免受管应用复用主桌面单实例
@@ -229,16 +235,16 @@ class WorkspaceManager:
         log_dir: str,
     ) -> _ManagedProc:
         log_path = os.path.join(log_dir, f"{role}.log")
-        log_fp = open(log_path, "wb")
-        self._log_files.append(log_fp)
-        proc = subprocess.Popen(
-            cmd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=log_fp,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        # 子进程持有自己的日志描述符，父进程无需等到工作区回收才关闭。
+        with open(log_path, "wb") as log_fp:
+            proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fp,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
         mp = _ManagedProc(
             role=role,
             proc=proc,
@@ -262,6 +268,9 @@ class WorkspaceManager:
         for name in (
             "IBUS_ADDRESS",
             "IBUS_ADDRESS_FILE",
+            "GTK_IM_MODULE",
+            "QT_IM_MODULE",
+            "XMODIFIERS",
             "DBUS_STARTER_ADDRESS",
             "DBUS_STARTER_BUS_TYPE",
             "DBUS_SESSION_BUS_PID",
@@ -270,12 +279,6 @@ class WorkspaceManager:
             "WAYLAND_SOCKET",
         ):
             env.pop(name, None)
-        env.update(
-            GTK_IM_MODULE="ibus",
-            QT_IM_MODULE="ibus",
-            XMODIFIERS="@im=ibus",
-            XDG_CONFIG_HOME=os.path.join(runtime_dir, "config"),
-        )
         ibus_bin = shutil.which("ibus-daemon")
         dbus_bin = shutil.which("dbus-daemon")
         if not ibus_bin or not dbus_bin:
@@ -296,30 +299,67 @@ class WorkspaceManager:
             if not self._wait_socket(bus, bus_path):
                 return
             env["DBUS_SESSION_BUS_ADDRESS"] = bus_address
-            env["IBUS_ADDRESS"] = ibus_address
+            # 守护进程及其子进程使用私有环境副本，就绪前不向应用发布输入法地址。
+            ime = {
+                "IBUS_ADDRESS": ibus_address,
+                "GTK_IM_MODULE": "ibus",
+                "QT_IM_MODULE": "ibus",
+                "XMODIFIERS": "@im=ibus",
+            }
             ibus = self._spawn(
                 role="ibus",
                 cmd=[ibus_bin, "--xim", f"--address={ibus_address}"],
-                env=env.copy(),
+                env={**env, **ime},
                 log_dir=runtime_dir,
             )
             if not self._wait_socket(ibus, ibus_path):
                 return
-            cli = shutil.which("ibus")
-            if cli:
-                engines = subprocess.run(
-                    [cli, "list-engine"],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                    timeout=2,
-                    check=False,
-                )
-                if engines.returncode != 0 or "libpinyin" not in engines.stdout:
-                    logging.getLogger(__name__).info("工作区未检测到 IBus libpinyin 引擎")
+            env.update(ime)
+            self._configure_ibus(env)
         except (OSError, subprocess.SubprocessError) as exc:
             logging.getLogger(__name__).info("工作区 IBus 初始化未完成：%s", exc)
+
+    @staticmethod
+    def _configure_ibus(env: dict[str, str]) -> None:
+        def run(*cmd: str) -> str:
+            return subprocess.run(
+                list(cmd), env=env, capture_output=True, text=True, errors="replace", timeout=2, check=True
+            ).stdout
+
+        cli = shutil.which("ibus")
+        settings = shutil.which("gsettings")
+        configured = False
+        if settings:
+            schema = "org.freedesktop.ibus.general"
+            try:
+                run(settings, "set", schema, "preload-engines", "['xkb:us::eng', 'libpinyin']")
+                run(settings, "set", schema, "use-system-keyboard-layout", "true")
+                engines = run(settings, "get", schema, "preload-engines")
+                configured = "libpinyin" in engines and "xkb:us::eng" in engines
+            except (OSError, subprocess.SubprocessError) as exc:
+                logging.getLogger(__name__).info("工作区 IBus 预加载配置失败：%s", exc)
+        if cli:
+            if not configured:
+                run(cli, "engine", "libpinyin")
+            if "libpinyin" not in run(cli, "list-engine"):
+                logging.getLogger(__name__).info("工作区未检测到 IBus libpinyin 引擎")
+
+    @staticmethod
+    def _embedded_openbox_config(runtime_dir: str) -> str:
+        """保留系统键鼠绑定，只对嵌入显示器取消装饰并最大化应用。"""
+        try:
+            template = Path("/etc/xdg/openbox/rc.xml").read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            template = ""
+        if "</applications>" not in template:
+            template = (
+                '<openbox_config xmlns="http://openbox.org/3.4/rc">'
+                "<applications></applications></openbox_config>"
+            )
+        rule = '<application class="*"><decor>no</decor><maximized>true</maximized></application>'
+        rc_path = Path(runtime_dir) / "openbox_rc.xml"
+        rc_path.write_text(template.replace("</applications>", rule + "</applications>", 1), encoding="utf-8")
+        return str(rc_path)
 
     def _build_app_command(
         self, app_preset: str, runtime_dir: str, app_url: str | None, *, has_session: bool = False
@@ -372,7 +412,6 @@ class WorkspaceManager:
 
             self._stopping.clear()
             self._managed.clear()
-            self._log_files.clear()
             self._last_residual_pids = []
             self._last_exit_statuses = {}
 
@@ -417,9 +456,12 @@ class WorkspaceManager:
                     self._prepare_ibus(ws_env, runtime_dir)
 
                 # 2. 启动 Openbox 窗口管理器
+                openbox_cmd = [openbox_bin]
+                if parent_xid is not None:
+                    openbox_cmd.extend(["--config-file", self._embedded_openbox_config(runtime_dir)])
                 ob_mp = self._spawn(
                     role="openbox",
-                    cmd=[openbox_bin],
+                    cmd=openbox_cmd,
                     env=ws_env,
                     log_dir=runtime_dir,
                 )
@@ -462,7 +504,8 @@ class WorkspaceManager:
                 self._watchdog_thread.start()
                 return handle
 
-            except Exception:
+            except BaseException:
+                # 无头启动期间 SIGTERM 会触发 SystemExit，尚未挂载的进程仍需回收。
                 self._stop_all_locked(runtime_dir=runtime_dir, display_num=display_num, reason="startup_failed")
                 raise
 
@@ -475,77 +518,97 @@ class WorkspaceManager:
         screen_size: tuple[int, int],
     ) -> None:
         xdotool = shutil.which("xdotool")
+        xprop = shutil.which("xprop")
         deadline = time.monotonic() + timeout_sec
+
+        def run(cmd: list[str], limit: float) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                cmd, env=ws_env, capture_output=True, text=True, errors="replace",
+                timeout=min(limit, max(0.01, deadline - time.monotonic())), check=False,
+            )
+
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 raise WorkspaceError(f"目标应用 {preset} 启动后提前退出（退出码 {proc.returncode}）")
-            if xdotool:
-                # IBus 面板也可能有可见窗口，不能把候选窗误当作目标应用。
-                match = ["--class", preset] if "DBUS_SESSION_BUS_ADDRESS" in ws_env else ["--name", "."]
-                res = subprocess.run(
-                    [xdotool, "search", "--onlyvisible", *match],
-                    env=ws_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=2,
-                    check=False,
-                )
-                win_ids = [w.strip() for w in res.stdout.splitlines() if w.strip()]
-                if win_ids:
-                    # 激活并将任务应用铺满虚拟桌面，避免黑边与漂移坐标导致误点菜单栏
-                    target_win = win_ids[-1]
-                    subprocess.run(
+            if not xdotool or not xprop:
+                # 无法确认窗口类型时由窗口管理器安排布局，避免强制缩放固定尺寸对话框。
+                return
+            try:
+                found = run([xdotool, "search", "--onlyvisible", "--class", preset], 2)
+                for win in reversed(found.stdout.splitlines()):
+                    if not win.isdigit() or time.monotonic() >= deadline:
+                        continue
+                    prop = run([xprop, "-id", win, "_NET_WM_WINDOW_TYPE"], 1)
+                    kind = prop.stdout.partition("=")[2].split(",")[0].strip()
+                    if prop.returncode or kind != "_NET_WM_WINDOW_TYPE_NORMAL":
+                        continue
+                    placed = run(
                         [
-                            xdotool,
-                            "windowmove",
-                            "--sync",
-                            target_win,
-                            "0",
-                            "0",
-                            "windowsize",
-                            "--sync",
-                            target_win,
-                            str(screen_size[0]),
-                            str(screen_size[1]),
-                            "windowactivate",
-                            "--sync",
-                            target_win,
+                            xdotool, "windowmove", "--sync", win, "0", "0",
+                            "windowsize", "--sync", win, str(screen_size[0]), str(screen_size[1]),
+                            "windowactivate", "--sync", win,
                         ],
-                        env=ws_env,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=3,
-                        check=False,
+                        3,
                     )
-                    time.sleep(0.35)
-                    return
+                    if placed.returncode == 0:
+                        time.sleep(0.35)
+                        return
+            except subprocess.TimeoutExpired:
+                # 窗口可能在枚举后消失或正在切换状态，重新枚举且不延长总截止时间。
+                pass
             time.sleep(0.2)
         # Firefox 首次冷启动可能稍慢，只要进程存活不阻断启动
 
     def _watch_xephyr(self, xephyr_proc: subprocess.Popen[bytes], workspace_id: str) -> None:
+        handle = self._handle
         xephyr_proc.wait()
-        if self._stopping.is_set():
+        if handle is None or handle.workspace_id != workspace_id:
             return
-        if self._handle is not None and self._handle.workspace_id == workspace_id:
-            if self._on_xephyr_exit is not None:
-                self._on_xephyr_exit("xephyr_exited")
+        handle.exited.set()
+        callback = self._on_xephyr_exit
+        if self._stopping.is_set() or self._handle is not handle or callback is None:
+            return
+        # 先匹配签名，不能把回调内部的 TypeError 当成旧签名并重复执行。
+        signature = inspect.signature(callback)
+        try:
+            signature.bind("xephyr_exited", workspace_id)
+        except TypeError:
+            if "workspace_id" in signature.parameters:
+                callback("xephyr_exited", workspace_id=workspace_id)
+            else:
+                callback("xephyr_exited")
+        else:
+            callback("xephyr_exited", workspace_id)
 
-    def stop_all(self, reason: str = "stop") -> dict[str, object]:
-        """幂等、逆序回收所有受管进程组，并删除临时认证与运行目录。"""
+    def stop_all(self, reason: str = "stop", *, force_xephyr: bool = False) -> dict[str, object]:
+        """幂等回收所有受管进程组。交接超时时先中断本工作区 X11 服务。"""
         with self._op_lock:
             runtime_dir = self._handle.runtime_dir if self._handle else None
             display_num = self._handle.display_num if self._handle else None
-            return self._stop_all_locked(runtime_dir=runtime_dir, display_num=display_num, reason=reason)
+            return self._stop_all_locked(
+                runtime_dir=runtime_dir, display_num=display_num, reason=reason, force_xephyr=force_xephyr
+            )
 
     def _stop_all_locked(
         self,
         runtime_dir: str | None,
         display_num: int | None = None,
         reason: str = "stop",
+        *,
+        force_xephyr: bool = False,
     ) -> dict[str, object]:
         self._stopping.set()
         tracked_pgids: list[int] = []
         exit_statuses: dict[str, int | None] = {}
+
+        if force_xephyr:
+            for mp in self._managed:
+                if mp.role == "xephyr" and mp.proc.poll() is None:
+                    try:
+                        os.killpg(mp.pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    break
 
         # 按相反顺序回收：应用 → Openbox → 可选 IBus 和 D-Bus → Xephyr
         for mp in reversed(self._managed):
@@ -564,13 +627,6 @@ class WorkspaceManager:
                     pass
                 time.sleep(0.1)
                 residual.extend(_pids_in_pgid(pgid))
-
-        for fp in self._log_files:
-            try:
-                fp.close()  # type: ignore[attr-defined]
-            except OSError:
-                pass
-        self._log_files.clear()
 
         if runtime_dir and os.path.isdir(runtime_dir):
             shutil.rmtree(runtime_dir, ignore_errors=True)

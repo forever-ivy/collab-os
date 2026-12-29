@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -12,8 +14,9 @@ from unittest.mock import Mock
 import pytest
 
 from collab_os import workspace
-from collab_os.executor import GuardedX11Executor
-from collab_os.models import WorkspaceConfig
+from collab_os.arbiter import ControlArbiter
+from collab_os.executor import FakeExecutor, GuardedX11Executor
+from collab_os.models import ErrorCode, WorkspaceConfig
 from collab_os.workspace import WorkspaceError, WorkspaceHandle, WorkspaceManager
 
 
@@ -46,6 +49,8 @@ def desktop(monkeypatch):
         probes.append((cmd, env.copy()))
         if cmd[0] == "/bin/xauth":
             Path(cmd[2]).touch()
+        if cmd[:2] == ["/bin/gsettings", "get"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="['xkb:us::eng', 'libpinyin']")
         return subprocess.CompletedProcess(cmd, 0, stdout="libpinyin - Intelligent Pinyin")
 
     def terminate(mp):
@@ -89,6 +94,8 @@ def test_standalone_preserves_original_command_and_dbus_wrapper(desktop):
     assert handle.parent_xid is None
     assert (handle.screen_width, handle.screen_height) == (800, 600)
     assert list(desktop.spawned) == ["xephyr", "openbox", "mousepad"]
+    assert desktop.spawned["openbox"].cmd == ["/bin/openbox"]
+    assert not (Path(handle.runtime_dir) / "openbox_rc.xml").exists()
     assert desktop.spawned["xephyr"].cmd == [
         "/bin/Xephyr",
         handle.display_str,
@@ -139,6 +146,11 @@ def test_embedding_argument_order_real_geometry_and_isolated_ime(desktop, xid):
     assert f"--address={app.env['DBUS_SESSION_BUS_ADDRESS']}" in bus.cmd
     assert f"--address={app.env['IBUS_ADDRESS']}" in ibus.cmd
     assert desktop.probes[-1] == (["/bin/ibus", "list-engine"], ibus.env)
+    assert [cmd for cmd, env in desktop.probes if cmd[0] == "/bin/gsettings" and env == app.env] == [
+        ["/bin/gsettings", "set", "org.freedesktop.ibus.general", "preload-engines", "['xkb:us::eng', 'libpinyin']"],
+        ["/bin/gsettings", "set", "org.freedesktop.ibus.general", "use-system-keyboard-layout", "true"],
+        ["/bin/gsettings", "get", "org.freedesktop.ibus.general", "preload-engines"],
+    ]
     for env in (app.env, ibus.env):
         assert env["DISPLAY"] == handle.display_str
         assert env["XAUTHORITY"] == handle.xauth_path
@@ -196,6 +208,16 @@ def test_failed_app_launch_reaps_ime_and_session(desktop):
     assert desktop.wm.process_tree() == []
 
 
+def test_signal_during_headless_start_reaps_unattached_processes(desktop):
+    desktop.wm._wait_app_window.side_effect = SystemExit(0)
+    with pytest.raises(SystemExit):
+        desktop.wm.start_workspace()
+    assert desktop.terminated == ["mousepad", "openbox", "xephyr"]
+    assert desktop.wm.handle is None
+    assert not Path(desktop.spawned["mousepad"].env["XDG_RUNTIME_DIR"]).exists()
+    assert desktop.wm.process_tree() == []
+
+
 @pytest.mark.parametrize(
     "output, expected",
     [
@@ -236,3 +258,153 @@ def test_frozen_child_env_restores_system_libraries_without_modifying_host(deskt
         assert "QT_PLUGIN_PATH" not in env and "QT_QPA_PLATFORM_PLUGIN_PATH" not in env
     assert os.environ["LD_LIBRARY_PATH"] == "/bundle/lib"
     assert os.environ["QT_PLUGIN_PATH"] == "/bundle/plugins"
+
+
+@pytest.mark.parametrize("parent", [None, 42])
+def test_xdg_config_and_data_are_fresh_for_every_launch(desktop, parent, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", "/host/config")
+    monkeypatch.setenv("XDG_DATA_HOME", "/host/data")
+    previous = set()
+    for _ in range(2):
+        handle = desktop.wm.start_workspace(parent_xid=parent)
+        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+            path = Path(desktop.spawned["mousepad"].env[key])
+            assert path.parent == Path(handle.runtime_dir) and path.is_dir()
+            assert path not in previous and not list(path.iterdir())
+            previous.add(path)
+            (path / "unsaved").touch()
+        desktop.wm.stop_all()
+        assert all(not p.exists() for p in previous)
+        desktop.spawned.clear()
+    assert os.environ["XDG_CONFIG_HOME"] == "/host/config" and os.environ["XDG_DATA_HOME"] == "/host/data"
+
+
+@pytest.mark.parametrize("template", [True, False])
+def test_borderless_embedded_openbox_uses_private_rc_and_preserves_bindings(desktop, monkeypatch, template):
+    original = Path.read_text
+
+    def read(path, *args, **kwargs):
+        if path == Path("/etc/xdg/openbox/rc.xml"):
+            if not template:
+                raise FileNotFoundError
+            return (
+                '<openbox_config xmlns="http://openbox.org/3.4/rc">'
+                '<keyboard><keybind key="A-Tab"/></keyboard><applications></applications></openbox_config>'
+            )
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    handle = desktop.wm.start_workspace(parent_xid=123)
+    rc = Path(handle.runtime_dir) / "openbox_rc.xml"
+    assert desktop.spawned["openbox"].cmd == ["/bin/openbox", "--config-file", str(rc)]
+    root = ET.parse(rc).getroot()
+    assert root.tag == "{http://openbox.org/3.4/rc}openbox_config"
+    rule = root.find("./{*}applications/{*}application[@class='*']")
+    assert rule is not None
+    assert rule.findtext("{*}decor") == "no" and rule.findtext("{*}maximized") == "true"
+    if template:
+        assert root.find("./{*}keyboard/{*}keybind[@key='A-Tab']") is not None
+    desktop.wm.stop_all()
+    assert not rc.exists()
+
+
+def test_failed_ibus_socket_never_publishes_stale_ime_variables(desktop, monkeypatch):
+    monkeypatch.setenv("QT_IM_MODULE", "host-ime")
+    monkeypatch.setenv("XMODIFIERS", "@im=host")
+    desktop.wm._wait_socket.side_effect = [True, False]
+    desktop.wm.start_workspace(parent_xid=1)
+    for role in ("mousepad", "openbox"):
+        env = desktop.spawned[role].env
+        assert env["DBUS_SESSION_BUS_ADDRESS"].endswith("/bus")
+        assert not {"IBUS_ADDRESS", "IBUS_ADDRESS_FILE", "GTK_IM_MODULE", "QT_IM_MODULE", "XMODIFIERS"} & env.keys()
+    assert not any(cmd[0] in {"/bin/ibus", "/bin/gsettings"} for cmd, _ in desktop.probes)
+
+
+def test_no_gsettings_selects_pinyin_on_private_bus(desktop):
+    desktop.missing.add("gsettings")
+    desktop.wm.start_workspace(parent_xid=42)
+    assert (["/bin/ibus", "engine", "libpinyin"], desktop.spawned["mousepad"].env) in desktop.probes
+
+
+@pytest.mark.parametrize("timeout_at", ["search", "xprop", "windowmove"])
+def test_wait_app_window_retries_timeout_and_skips_restore_dialog(monkeypatch, timeout_at):
+    monkeypatch.setattr(workspace.shutil, "which", lambda name: name)
+    monkeypatch.setattr(workspace.time, "sleep", lambda _: None)
+    commands = []
+    expired = False
+
+    def run(cmd, **kwargs):
+        nonlocal expired
+        commands.append(cmd)
+        if timeout_at in cmd and not expired:
+            expired = True
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        if cmd[1] == "search":
+            output = "101\n102\n"
+        elif cmd[0] == "xprop":
+            kind = "DIALOG" if cmd[2] == "102" else "NORMAL"
+            output = f"_NET_WM_WINDOW_TYPE(ATOM) = _NET_WM_WINDOW_TYPE_{kind}\n"
+        else:
+            output = ""
+        return subprocess.CompletedProcess(cmd, 0, stdout=output)
+
+    monkeypatch.setattr(workspace.subprocess, "run", run)
+    proc = Mock()
+    proc.poll.return_value = None
+    WorkspaceManager()._wait_app_window(proc, {}, "mousepad", 1, (1024, 680))
+    assert expired
+    assert ["xprop", "-id", "102", "_NET_WM_WINDOW_TYPE"] in commands
+    assert commands[-1] == [
+        "xdotool", "windowmove", "--sync", "101", "0", "0", "windowsize", "--sync", "101", "1024", "680",
+        "windowactivate", "--sync", "101",
+    ]
+    assert not any("windowmove" in cmd and "102" in cmd for cmd in commands)
+
+
+@pytest.mark.parametrize("arity", [1, 2])
+def test_watchdog_sets_exit_event_first_and_supports_legacy_callback(arity):
+    handle = WorkspaceHandle("ws-1", 99, ":99", "/auth", "/dir", "mousepad", 100, 80)
+    calls = []
+
+    def legacy(reason):
+        calls.append((handle.exited.is_set(), reason))
+
+    def current(reason, ws_id):
+        calls.append((handle.exited.is_set(), reason, ws_id))
+
+    manager = WorkspaceManager(on_xephyr_exit=legacy if arity == 1 else current)
+    manager._handle = handle
+    assert not handle.exited.is_set()
+    manager._watch_xephyr(Mock(), "ws-1")
+    assert calls == [(True, "xephyr_exited", "ws-1")[:arity + 1]]
+
+
+def test_watchdog_before_attach_invalidates_token_and_old_id_cannot_stop_live_workspace():
+    arbiter = ControlArbiter()
+    manager = WorkspaceManager(on_xephyr_exit=arbiter.emergency_stop)
+    manager._handle = WorkspaceHandle("gone", 99, ":99", "/auth", "/dir", "mousepad", 100, 80)
+    token = arbiter.begin_launch_token()
+    manager._watch_xephyr(Mock(), "gone")
+    assert manager.handle.exited.is_set()
+    assert arbiter.attach_workspace("gone", FakeExecutor(), launch_token=token).code == ErrorCode.STOPPED
+    assert arbiter.attach_workspace("replacement", FakeExecutor(), launch_token=arbiter.begin_launch_token()).ok
+    manager._watch_xephyr(Mock(), "gone")
+    assert arbiter.observe()[0].ok
+
+
+def test_timeout_kills_only_managed_xephyr_before_regular_reaping(desktop, monkeypatch):
+    handle = desktop.wm.start_workspace(parent_xid=42)
+    arbiter = ControlArbiter(on_emergency_stop=desktop.wm.stop_all)
+    executor = FakeExecutor()
+    assert arbiter.attach_workspace(handle.workspace_id, executor).ok
+    calls = []
+    monkeypatch.setattr(executor, "release_all_keys", Mock(side_effect=TimeoutError("stuck")))
+
+    def killpg(pgid, sig):
+        calls.append((pgid, sig, list(desktop.terminated), executor.closed))
+
+    monkeypatch.setattr(workspace.os, "killpg", killpg)
+    assert arbiter.request_takeover().code == ErrorCode.HANDOFF_TIMEOUT
+    assert calls == [(desktop.spawned["xephyr"].proc.pid, signal.SIGKILL, [], False)]
+    assert desktop.terminated == list(reversed(desktop.spawned)) and executor.closed
+    assert not desktop.wm.last_residual_pids

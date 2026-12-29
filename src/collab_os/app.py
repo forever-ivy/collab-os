@@ -14,7 +14,36 @@ from collab_os.arbiter import ControlArbiter
 from collab_os.executor import GuardedX11Executor
 from collab_os.mcp_server import CollabMcpServer
 from collab_os.models import ControlState, ErrorCode, WorkspaceConfig
-from collab_os.workspace import WorkspaceManager
+from collab_os.workspace import WorkspaceError, WorkspaceHandle, WorkspaceManager
+
+
+def _start_standalone(wm: WorkspaceManager, arbiter: ControlArbiter, **options: str) -> WorkspaceHandle:
+    """独立模式与自检共用启动栅栏，避免 watchdog 早退后仍发布就绪。"""
+    token = arbiter.begin_launch_token()
+    handle = wm.start_workspace(**options)
+    executor = None
+    attached = False
+    try:
+        if handle.exited.is_set():
+            raise WorkspaceError("Xephyr 在挂载前退出")
+        executor = GuardedX11Executor(handle.display_str, handle.xauth_path)
+        result = arbiter.attach_workspace(
+            handle.workspace_id, executor, display_str=handle.display_str, launch_token=token
+        )
+        if not result.ok:
+            raise WorkspaceError(result.message)
+        attached = True
+        if handle.exited.is_set():
+            arbiter.emergency_stop("xephyr_exited", workspace_id=handle.workspace_id)
+            raise WorkspaceError("Xephyr 在挂载时退出")
+        return handle
+    finally:
+        if not attached:
+            try:
+                if executor is not None:
+                    executor.close()
+            finally:
+                wm.stop_all("attach_failed")
 
 
 def _run_self_test(config: WorkspaceConfig) -> int:
@@ -35,10 +64,7 @@ def _run_self_test(config: WorkspaceConfig) -> int:
         "host_display": os.environ.get("DISPLAY", ""),
     }
     try:
-        handle = wm.start_workspace(app_preset="mousepad")
-        executor = GuardedX11Executor(handle.display_str, handle.xauth_path)
-        attach = arbiter.attach_workspace(handle.workspace_id, executor, display_str=handle.display_str)
-        assert attach.ok, attach.message
+        handle = _start_standalone(wm, arbiter, app_preset="mousepad")
 
         obs_resp, obs = arbiter.observe("self_test_initial")
         assert obs_resp.ok and obs is not None, obs_resp.message
@@ -69,6 +95,7 @@ def _run_self_test(config: WorkspaceConfig) -> int:
         # 急停并校验残留进程为 0
         stop_resp = arbiter.emergency_stop("self_test_done")
         assert stop_resp.state == ControlState.STOPPED, stop_resp.to_dict()
+        assert stop_resp.data["cleanup_ok"], stop_resp.to_dict()
         residuals = wm.last_residual_pids
         assert len(residuals) == 0, f"发现残留受管进程: {residuals}"
 
@@ -87,7 +114,7 @@ def _run_self_test(config: WorkspaceConfig) -> int:
         )
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - 自检入口必须清理工作区并输出失败报告
         arbiter.emergency_stop("self_test_error")
         report["status"] = "FAIL"
         report["error"] = str(exc)
@@ -160,9 +187,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.headless:
-            handle = wm.start_workspace(app_preset=config.app_preset, app_url=config.app_url)
-            executor = GuardedX11Executor(handle.display_str, handle.xauth_path)
-            arbiter.attach_workspace(handle.workspace_id, executor, display_str=handle.display_str)
+            try:
+                handle = _start_standalone(wm, arbiter, app_preset=config.app_preset, app_url=config.app_url)
+            except WorkspaceError as exc:
+                print(f"[collab-os] 无控制窗模式启动失败: {exc}", file=sys.stderr)
+                return 1
             print(
                 f"[collab-os] 无控制窗模式就绪: workspace={handle.workspace_id} display={handle.display_str}",
                 flush=True,

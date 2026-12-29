@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import socket
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
 from itertools import pairwise
+from unittest.mock import Mock
 
 import pytest
 
 from collab_os.arbiter import ControlArbiter
-from collab_os.executor import FakeExecutor
-from collab_os.models import ErrorCode, UiEventBatch
+from collab_os.executor import DisplayUnavailableError, FakeExecutor, GuardedX11Executor
+from collab_os.models import ControlState, ErrorCode, UiEventBatch
 
 
 def _ready(**kwargs):
@@ -368,3 +371,263 @@ def test_inflight_done_precedes_drained_and_keeps_its_own_geometry():
     assert done.event == "click_done" and done.state == "HANDOFF_PENDING"
     assert done.op_id == events[0].op_id and (done.width, done.height) == (64, 48)
     assert drained.event == "takeover_pending_drained" and ready.event == "takeover_ready"
+
+
+def test_x11_releases_entire_bitmap_modifiers_and_buttons_and_verifies(monkeypatch, tmp_path):
+    from Xlib import X
+    from Xlib.ext import xtest
+
+    executor = GuardedX11Executor(":99", str(tmp_path))
+    display = executor._dpy = Mock()
+    display.keysym_to_keycode.return_value = 50
+    pressed = bytearray(32)
+    for code in (0, 7, 8, 37, 38, 71, 121, 204, 255):
+        pressed[code // 8] |= 1 << (code % 8)
+    display.query_keymap.side_effect = [pressed, bytes(32)]
+    events = []
+    monkeypatch.setattr(xtest, "fake_input", lambda dpy, kind, detail: events.append((kind, detail)))
+    executor.release_all_keys()
+    assert events == [(X.KeyRelease, k) for k in (8, 37, 38, 50, 71, 121, 204, 255)] + [
+        (X.ButtonRelease, b) for b in (1, 2, 3)
+    ]
+    assert [c[0] for c in display.method_calls if c[0] != "keysym_to_keycode"] == [
+        "query_keymap", "sync", "query_keymap"
+    ]
+    display.query_keymap.side_effect = [pressed, pressed]
+    with pytest.raises(DisplayUnavailableError, match="38"):
+        executor.release_all_keys()
+
+
+def test_guarded_release_and_close_locks_are_bounded_and_close_interrupts_socket(tmp_path):
+    executor = GuardedX11Executor(":99", str(tmp_path))
+    display = executor._dpy = Mock()
+    client, server = socket.socketpair()
+    with client, server, executor._io_lock:
+        display.display.socket = client
+        server.settimeout(0.5)
+        with pytest.raises(TimeoutError):
+            executor.release_all_keys(timeout_sec=0.01)
+        with pytest.raises(TimeoutError):
+            executor.close(timeout_sec=0.01)
+        assert server.recv(1) == b""
+    executor.close()
+    display.close.assert_called_once()
+    with pytest.raises(DisplayUnavailableError):
+        executor.release_all_keys()
+
+
+def test_x11_blocked_query_times_out_while_holding_lock_then_close_wakes_it(tmp_path):
+    executor = GuardedX11Executor(":99", str(tmp_path))
+    display = executor._dpy = Mock()
+    interrupted = threading.Event()
+
+    def query():
+        interrupted.wait(2)
+        raise OSError("disconnected")
+
+    display.query_keymap.side_effect = query
+    display.display.socket.shutdown.side_effect = lambda how: interrupted.set()
+    try:
+        with pytest.raises(TimeoutError):
+            executor.release_all_keys(timeout_sec=0.1)
+        assert executor._io_lock.locked()
+        executor.close(timeout_sec=0.5)
+        assert interrupted.is_set() and not executor._io_lock.locked()
+        display.display.socket.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+    finally:
+        interrupted.set()
+
+
+@pytest.mark.parametrize("replace_workspace", [False, True])
+def test_handback_releases_outside_lock_then_rechecks_generation(monkeypatch, replace_workspace):
+    arbiter, executor = _ready()
+    view = _view(arbiter)
+    human = arbiter.request_takeover()
+    entered, unblock = threading.Event(), threading.Event()
+
+    def release():
+        if not entered.is_set():
+            entered.set()
+            assert unblock.wait(2)
+
+    monkeypatch.setattr(executor, "release_all_keys", release)
+    with ThreadPoolExecutor(1) as pool:
+        returning = pool.submit(arbiter.handback)
+        try:
+            assert entered.wait(1)
+            assert arbiter.snapshot()["state"] == "HUMAN_CONTROL"
+            assert arbiter.observe()[0].code == ErrorCode.HUMAN_IN_CONTROL
+            assert arbiter.click(view.view_id, 3, 4).code == ErrorCode.HUMAN_IN_CONTROL
+            assert arbiter.handback().code == ErrorCode.BUSY
+            if replace_workspace:
+                arbiter.emergency_stop()
+                assert arbiter.attach_workspace("ws-2", FakeExecutor()).ok
+                assert arbiter.request_takeover().ok
+                before = arbiter.snapshot()
+        finally:
+            unblock.set()
+        result = returning.result(1)
+    if replace_workspace:
+        assert not result.ok and arbiter.snapshot() == before
+    else:
+        assert result.ok and result.generation == human.generation + 1
+        assert arbiter.snapshot()["latest_view_id"] is None and arbiter.snapshot()["must_observe"]
+        assert _view(arbiter).generation == result.generation
+
+
+@pytest.mark.parametrize("handback", [False, True])
+@pytest.mark.parametrize("failure", [DisplayUnavailableError, RuntimeError, TimeoutError])
+def test_release_failure_keeps_gate_closed_and_wakes_waiters(handback, failure, monkeypatch):
+    arbiter, executor = _ready()
+    if handback:
+        assert arbiter.request_takeover().ok
+    monkeypatch.setattr(executor, "release_all_keys", Mock(side_effect=failure("failed")))
+    response = arbiter.handback() if handback else arbiter.request_takeover()
+    assert not response.ok and response.state == ControlState.STOPPED
+    assert response.code == {
+        DisplayUnavailableError: ErrorCode.DISPLAY_UNAVAILABLE,
+        RuntimeError: ErrorCode.INTERNAL_ERROR,
+        TimeoutError: ErrorCode.HANDOFF_TIMEOUT,
+    }[failure]
+    assert arbiter.observe()[0].code == ErrorCode.STOPPED
+    assert executor.closed
+
+
+@pytest.mark.parametrize("handback", [False, True])
+def test_blocked_legacy_release_obeys_handoff_deadline_and_kills_before_close(handback, monkeypatch):
+    resume = threading.Event()
+    order = []
+
+    def cleanup(reason, *, force_xephyr=False):
+        order.append((reason, force_xephyr))
+        resume.set()
+
+    arbiter, executor = _ready(handoff_timeout_sec=0.08, on_emergency_stop=cleanup)
+    if handback:
+        assert arbiter.request_takeover().ok
+
+    def release():
+        order.append("release")
+        assert resume.wait(2)
+
+    monkeypatch.setattr(executor, "release_all_keys", release)
+    monkeypatch.setattr(executor, "close", lambda: order.append("close"))
+    start = time.monotonic()
+    try:
+        response = arbiter.handback() if handback else arbiter.request_takeover()
+        assert time.monotonic() - start < 0.75
+        assert response.code == ErrorCode.HANDOFF_TIMEOUT and response.state == ControlState.STOPPED
+        assert order == ["release", ("handoff_timeout", True), "close"]
+    finally:
+        resume.set()
+
+
+def test_takeover_passes_only_remaining_inflight_budget_to_release(monkeypatch):
+    arbiter, executor = _ready(handoff_timeout_sec=1.0)
+    view = _view(arbiter)
+    executor.on_action_enter, executor.action_gate = threading.Event(), threading.Event()
+    budgets = []
+
+    def release(*, timeout_sec):
+        budgets.append(timeout_sec)
+
+    monkeypatch.setattr(executor, "release_all_keys", release)
+    with ThreadPoolExecutor(2) as pool:
+        action = pool.submit(arbiter.click, view.view_id, 1, 1)
+        try:
+            assert executor.on_action_enter.wait(1)
+            takeover = pool.submit(arbiter.request_takeover)
+            with arbiter._cond:
+                assert arbiter._cond.wait_for(lambda: arbiter.snapshot()["state"] == "HANDOFF_PENDING", 1)
+            time.sleep(0.06)
+        finally:
+            executor.action_gate.set()
+        assert action.result(1).ok and takeover.result(1).ok
+    assert len(budgets) == 2 and 0 < budgets[-1] < 0.96
+
+
+def test_launch_cancellation_and_supersession_are_atomic_even_when_already_stopped():
+    arbiter = ControlArbiter()
+    token = arbiter.begin_launch_token()
+    entered, proceed = threading.Event(), threading.Event()
+
+    def launch():
+        entered.set()
+        assert proceed.wait(2)
+        return arbiter.attach_workspace("cancelled", FakeExecutor(), launch_token=token)
+
+    with ThreadPoolExecutor(1) as pool:
+        late = pool.submit(launch)
+        try:
+            assert entered.wait(1)
+            assert arbiter.emergency_stop().data["cleanup_ok"] is True
+        finally:
+            proceed.set()
+        result = late.result(1)
+    assert not result.ok and result.code == ErrorCode.STOPPED
+    assert arbiter.observe()[0].code == arbiter.click("late", 1, 1).code == ErrorCode.STOPPED
+    old, current = arbiter.begin_launch_token(), arbiter.begin_launch_token()
+    assert current > old > token
+    assert arbiter.attach_workspace("old", FakeExecutor(), launch_token=old).code == ErrorCode.STOPPED
+    assert arbiter.attach_workspace("new", FakeExecutor(), launch_token=current).ok
+    assert arbiter.attach_workspace("duplicate", FakeExecutor(), launch_token=current).code == ErrorCode.STOPPED
+    before = arbiter.snapshot()
+    arbiter.emergency_stop("xephyr_exited", workspace_id="old")
+    assert arbiter.snapshot() == before
+    assert arbiter.emergency_stop("xephyr_exited", workspace_id="new").state == ControlState.STOPPED
+    assert arbiter.attach_workspace("replay", FakeExecutor(), launch_token=current).code == ErrorCode.STOPPED
+    assert arbiter.attach_workspace("legacy", FakeExecutor()).ok
+
+
+def test_audit_disk_failure_keeps_memory_events_and_never_strands_handoff(tmp_path, caplog):
+    path = tmp_path / "events.jsonl"
+    arbiter, _ = _ready(log_path=str(path))
+    path.unlink()
+    path.mkdir()
+    assert arbiter.request_takeover().ok
+    assert arbiter.handback().ok
+    assert arbiter.emergency_stop().data["cleanup_ok"] is True
+    assert "审计日志写入失败" in caplog.text
+    assert [e.event for e in arbiter.recent_events()][-4:] == [
+        "takeover_pending_drained", "takeover_ready", "handback", "emergency_stop"
+    ]
+
+
+@pytest.mark.parametrize("result", [None, {"residual_pids": [11, 22]}, OSError("kill failed"), {"cleanup_error": "bad"}])
+def test_cleanup_status_persists_for_repeated_emergency_stop(result):
+    def cleanup(reason):
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    arbiter, _ = _ready(on_emergency_stop=cleanup)
+    first = arbiter.emergency_stop()
+    assert first.data["stop_reason"] == "emergency_stop"
+    assert first.data["cleanup_ok"] is (result is None)
+    assert first.data["residual_pids"] == (result.get("residual_pids", []) if isinstance(result, dict) else [])
+    if result is not None:
+        assert first.data["cleanup_error"]
+    assert arbiter.emergency_stop().data == first.data
+
+
+@pytest.mark.parametrize("stuck", ["release_all_keys", "close"])
+def test_stop_timeout_forces_cleanup_and_retries_close_without_hanging(stuck, monkeypatch):
+    resume = threading.Event()
+    calls = []
+
+    def cleanup(reason, *, force_xephyr=False):
+        calls.append((reason, force_xephyr))
+        resume.set()
+
+    arbiter, executor = _ready(on_emergency_stop=cleanup)
+    blocked = Mock(side_effect=lambda: resume.wait(3))
+    monkeypatch.setattr(executor, stuck, blocked)
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(arbiter.emergency_stop, "stop_now")
+        try:
+            response = future.result(1.5)
+        finally:
+            resume.set()
+    assert calls == [("stop_now", True)]
+    assert response.data["cleanup_ok"] is False and response.data["cleanup_error"]
+    assert blocked.call_count == (2 if stuck == "close" else 1)
