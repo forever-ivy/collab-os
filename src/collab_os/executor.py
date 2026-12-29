@@ -14,6 +14,7 @@ from typing import Protocol
 from PIL import Image
 
 from .models import normalize_key
+from .workspace import _system_process_env
 
 
 class DisplayUnavailableError(RuntimeError):
@@ -73,13 +74,14 @@ class GuardedX11Executor:
         self._dpy = None
 
     def _ws_env(self) -> dict[str, str]:
-        return {
+        env = {
             "DISPLAY": self._display_str,
             "XAUTHORITY": self._xauth_path,
             "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
         }
+        return _system_process_env(env)
 
     def _ensure_display(self):
         if self._closed or not os.path.exists(self._xauth_path):

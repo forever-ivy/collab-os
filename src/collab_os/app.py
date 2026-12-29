@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import sys
+import threading
 import time
 
 from collab_os.arbiter import ControlArbiter
@@ -108,6 +109,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--log-path", default=None, help="JSONL 审计日志写入路径")
     p.add_argument("--headless", action="store_true", help="无控制窗模式（仅启动工作区与本机 MCP 服务）")
     p.add_argument("--self-test", action="store_true", help="运行打包移动目录自检并退出")
+    p.add_argument("--ui", choices=["codex", "tk"], default="codex", help="控制窗类型，默认 Codex 小窗")
+    p.add_argument("--always-on-top", action="store_true", help="Codex 小窗启动时置顶")
+    p.add_argument("--no-overlay", action="store_true", help="关闭 Codex 透明动画，保留物理输入门禁")
     return p
 
 
@@ -142,13 +146,17 @@ def main(argv: list[str] | None = None) -> int:
     mcp_server.start()
     print(f"[collab-os] 本机 MCP 服务已启动: {mcp_server.endpoint_url}", flush=True)
 
+    shutdown_event = threading.Event() if not args.headless and args.ui == "codex" else None
+
     def _handle_sig(_signum: int, _frame: object) -> None:
+        if shutdown_event is not None:
+            shutdown_event.set()
+            return
         arbiter.emergency_stop("signal_interrupt")
-        mcp_server.stop()
         sys.exit(0)
 
-    signal.signal(signal.SIGINT, _handle_sig)
-    signal.signal(signal.SIGTERM, _handle_sig)
+    previous_int = signal.signal(signal.SIGINT, _handle_sig)
+    previous_term = signal.signal(signal.SIGTERM, _handle_sig)
 
     try:
         if args.headless:
@@ -163,19 +171,46 @@ def main(argv: list[str] | None = None) -> int:
                 time.sleep(0.3)
             return 0
 
-        from collab_os.control_window import ControlWindow
+        if args.ui == "tk":
+            from collab_os.control_window import ControlWindow
 
-        win = ControlWindow(
+            win = ControlWindow(
+                config=config,
+                workspace_manager=wm,
+                arbiter=arbiter,
+                mcp_url=mcp_server.endpoint_url,
+            )
+            win.run()
+            return 0
+
+        try:
+            from collab_os.ui.codex_window import run_codex_ui
+        except ModuleNotFoundError as exc:
+            if (exc.name or "").split(".", 1)[0] not in {"PySide6", "shiboken6"}:
+                raise
+            print(
+                "Codex 控制窗需要 PySide6-Essentials。\n"
+                "请安装 UI 依赖（pip install -e '.[dev,ui]'），或使用 collab-os --ui tk。",
+                file=sys.stderr,
+            )
+            return 1
+
+        return run_codex_ui(
             config=config,
             workspace_manager=wm,
             arbiter=arbiter,
             mcp_url=mcp_server.endpoint_url,
+            always_on_top=args.always_on_top,
+            overlay_enabled=not args.no_overlay,
+            shutdown_event=shutdown_event,
         )
-        win.run()
-        return 0
     finally:
-        arbiter.emergency_stop("process_exit")
-        mcp_server.stop()
+        try:
+            arbiter.emergency_stop("process_exit")
+        finally:
+            mcp_server.stop()
+            signal.signal(signal.SIGINT, previous_int)
+            signal.signal(signal.SIGTERM, previous_term)
 
 
 if __name__ == "__main__":

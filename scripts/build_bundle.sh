@@ -7,8 +7,8 @@ OUT_NAME="collab-os-linux-${ARCH}"
 
 cd "$ROOT_DIR"
 
-if [ ! -x ".venv/bin/pyinstaller" ]; then
-  echo "未找到 .venv/bin/pyinstaller，请先执行: .venv/bin/pip install -e '.[dev]'" >&2
+if [ ! -x ".venv/bin/pyinstaller" ] || ! .venv/bin/python -c 'from PySide6 import QtCore, QtGui, QtWidgets'; then
+  echo "缺少 PyInstaller 或 Qt，先执行 .venv/bin/pip install -e '.[dev,ui]'" >&2
   exit 1
 fi
 
@@ -20,6 +20,14 @@ rm -rf "build" "dist/${OUT_NAME}"
   --onedir \
   --name "collab-os" \
   --paths "src" \
+  --hidden-import "collab_os.ui.codex_window" \
+  --hidden-import "PySide6.QtCore" \
+  --hidden-import "PySide6.QtGui" \
+  --hidden-import "PySide6.QtWidgets" \
+  --hidden-import "Xlib.support.unix_connect" \
+  --hidden-import "Xlib.ext.shape" \
+  --hidden-import "Xlib.ext.xfixes" \
+  --hidden-import "Xlib.ext.composite" \
   --hidden-import "Xlib.ext.xtest" \
   --hidden-import "Xlib.keysymdef.latin1" \
   --hidden-import "Xlib.keysymdef.miscellany" \
@@ -45,3 +53,4 @@ echo "=== 打包完成 ==="
 echo "架构: ${ARCH}"
 echo "产物: ${ROOT_DIR}/dist/${OUT_NAME}"
 ls -lh "dist/${OUT_NAME}/collab-os"
+du -sh "dist/${OUT_NAME}"
