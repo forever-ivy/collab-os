@@ -491,6 +491,7 @@ def test_release_failure_keeps_gate_closed_and_wakes_waiters(handback, failure, 
     }[failure]
     assert arbiter.observe()[0].code == ErrorCode.STOPPED
     assert executor.closed
+    assert arbiter.snapshot()["cleanup_ok"] and arbiter.snapshot()["cleanup_error"] == ""
 
 
 @pytest.mark.parametrize("handback", [False, True])
@@ -629,5 +630,181 @@ def test_stop_timeout_forces_cleanup_and_retries_close_without_hanging(stuck, mo
         finally:
             resume.set()
     assert calls == [("stop_now", True)]
-    assert response.data["cleanup_ok"] is False and response.data["cleanup_error"]
+    assert response.data["cleanup_ok"] is True and response.data["cleanup_error"] == ""
+    assert arbiter.snapshot()["cleanup_ok"] and arbiter.snapshot()["cleanup_error"] == ""
+    assert "release_warning" in arbiter.recent_events()[-1].detail
+    assert arbiter.attach_workspace("restarted", FakeExecutor(), launch_token=arbiter.begin_launch_token()).ok
     assert blocked.call_count == (2 if stuck == "close" else 1)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_cancel_launch_token_fences_waiting_attach_without_io(explicit):
+    cleanup = Mock()
+    arbiter = ControlArbiter(on_emergency_stop=cleanup)
+    token = arbiter.begin_launch_token()
+    assert arbiter.bind_launch_workspace(token, "late")
+    barrier = threading.Barrier(2)
+    proceed = threading.Event()
+
+    def attach():
+        barrier.wait(timeout=2)
+        assert proceed.wait(2)
+        return arbiter.attach_workspace("late", FakeExecutor(), launch_token=token)
+
+    with ThreadPoolExecutor(2) as pool:
+        result = pool.submit(attach)
+        barrier.wait(timeout=2)
+        try:
+            with arbiter._log_lock:
+                pool.submit(arbiter.cancel_launch_token, token if explicit else None).result(0.5)
+        finally:
+            proceed.set()
+        assert result.result(1).code == ErrorCode.STOPPED
+    assert not arbiter.bind_launch_workspace(token, "late")
+    cleanup.assert_not_called()
+    assert not arbiter.recent_events()
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_late_watchdog_and_cancellation_do_not_revoke_new_launch(bound):
+    arbiter = ControlArbiter()
+    old = arbiter.begin_launch_token()
+    assert arbiter.bind_launch_workspace(old, "old")
+    token = arbiter.begin_launch_token()
+    assert not arbiter.bind_launch_workspace(old, "old")
+    if bound:
+        assert arbiter.bind_launch_workspace(token, "new")
+    arbiter.cancel_launch_token(old)
+    arbiter.emergency_stop("xephyr_exited", workspace_id="old")
+    assert arbiter.bind_launch_workspace(token, "new")
+    assert not arbiter.bind_launch_workspace(token, "old")
+    assert not arbiter.attach_workspace("old", FakeExecutor(), launch_token=token).ok
+    assert arbiter.attach_workspace("new", FakeExecutor(), launch_token=token).ok
+    assert not arbiter.bind_launch_workspace(token, "new")
+    assert arbiter.emergency_stop("xephyr_exited", workspace_id="old").code == ErrorCode.STALE_GENERATION
+    assert arbiter.observe()[0].ok
+
+
+@pytest.mark.parametrize("failure", [(False, "引擎不匹配"), RuntimeError("IBus 断开"), TimeoutError()])
+def test_handback_reset_failure_keeps_human_control_and_can_retry(failure):
+    reset = Mock(side_effect=[failure, (True, "")])
+    arbiter, executor = _ready(on_handback_reset_ime=reset)
+    view = _view(arbiter)
+    human = arbiter.request_takeover()
+    reset.assert_not_called()
+    sub = arbiter.subscribe_events()
+    result = arbiter.handback()
+    assert not result.ok and result.code == ErrorCode.INTERNAL_ERROR
+    assert result.state == ControlState.HUMAN_CONTROL and result.generation == human.generation
+    assert arbiter.drain_events(sub).events[0].event == "handback_failed"
+    assert arbiter.observe()[0].code == ErrorCode.HUMAN_IN_CONTROL
+    assert arbiter.type_text(view.view_id, "未授权").code == ErrorCode.HUMAN_IN_CONTROL
+    assert not executor.ops and not executor.closed
+    assert arbiter.handback().ok and arbiter.snapshot()["must_observe"]
+    assert _view(arbiter).generation == human.generation + 1
+
+
+def test_handback_reset_runs_after_release_outside_lock_and_discards_late_success(monkeypatch):
+    arbiter, executor = _ready(handoff_timeout_sec=1)
+    assert arbiter.request_takeover().ok
+    entered, proceed = threading.Event(), threading.Event()
+    order = []
+
+    def release(*, timeout_sec):
+        order.append(("release", timeout_sec))
+
+    def reset(timeout):
+        order.append(("reset", timeout))
+        entered.set()
+        assert proceed.wait(2)
+        return True, ""
+
+    monkeypatch.setattr(executor, "release_all_keys", release)
+    arbiter.set_handback_reset_ime_callback(reset)
+    with ThreadPoolExecutor(1) as pool:
+        returning = pool.submit(arbiter.handback)
+        try:
+            assert entered.wait(1)
+            assert [step for step, _ in order] == ["release", "reset"]
+            assert 0 < order[1][1] < order[0][1] <= 1
+            assert arbiter.snapshot()["state"] == "HUMAN_CONTROL"
+            assert arbiter.handback().code == ErrorCode.BUSY
+            assert arbiter.observe()[0].code == ErrorCode.HUMAN_IN_CONTROL
+            arbiter.emergency_stop()
+            assert arbiter.attach_workspace("replacement", FakeExecutor()).ok
+            assert arbiter.request_takeover().ok
+            before = arbiter.snapshot()
+        finally:
+            proceed.set()
+        assert not returning.result(1).ok and arbiter.snapshot() == before
+
+
+def test_handback_hung_reset_obeys_deadline_without_stopping_workspace():
+    resume = threading.Event()
+
+    def reset(_timeout):
+        resume.wait(2)
+        return True, ""
+
+    arbiter, executor = _ready(handoff_timeout_sec=0.1, on_handback_reset_ime=reset)
+    assert arbiter.request_takeover().ok
+    start = time.monotonic()
+    try:
+        result = arbiter.handback()
+        assert time.monotonic() - start < 0.75
+        assert result.code == ErrorCode.INTERNAL_ERROR and result.state == ControlState.HUMAN_CONTROL
+        assert not executor.closed
+    finally:
+        resume.set()
+
+
+def test_retry_cleanup_retries_final_close_and_preserves_original_stop_reason(monkeypatch):
+    cleanup = Mock(return_value={"residual_pids": []})
+    arbiter, executor = _ready(on_emergency_stop=cleanup)
+    assert arbiter.retry_cleanup().code == ErrorCode.INVALID_STATE
+    close = Mock(side_effect=[TimeoutError(), OSError("still open"), None])
+    monkeypatch.setattr(executor, "close", close)
+    stop = arbiter.emergency_stop("manual")
+    assert not stop.data["cleanup_ok"] and "still open" in arbiter.snapshot()["cleanup_error"]
+    assert not arbiter.attach_workspace("too early", FakeExecutor()).ok
+    assert not arbiter.bind_launch_workspace(arbiter.begin_launch_token(), "too early")
+    assert close.call_count == 2
+    sub = arbiter.subscribe_events()
+    result = arbiter.retry_cleanup()
+    assert result.ok and result.data["stop_reason"] == "manual"
+    assert result.data["cleanup_ok"] and result.data["cleanup_error"] == ""
+    assert arbiter.emergency_stop().data == result.data and close.call_count == 3
+    cleanup.assert_called_with("retry_cleanup")
+    (event,) = arbiter.drain_events(sub).events
+    assert event.event == "retry_cleanup" and event.phase == "done"
+    assert arbiter.attach_workspace("new", FakeExecutor()).ok
+
+
+def test_retry_cleanup_deadline_concurrency_and_failure_snapshot():
+    entered, resume = threading.Event(), threading.Event()
+
+    def cleanup(reason, *, timeout_sec):
+        if reason == "retry_cleanup":
+            assert 0 < timeout_sec <= 0.2
+            entered.set()
+            assert resume.wait(2)
+        return {"residual_pids": [42]}
+
+    arbiter, _ = _ready(on_emergency_stop=cleanup)
+    arbiter.emergency_stop("xephyr_exited", workspace_id="ws-1")
+    assert not arbiter.snapshot()["cleanup_ok"] and "42" in arbiter.snapshot()["cleanup_error"]
+    sub = arbiter.subscribe_events()
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(arbiter.retry_cleanup, timeout_sec=0.2)
+        try:
+            assert entered.wait(1)
+            assert not arbiter.snapshot()["cleanup_ok"]
+            assert arbiter.retry_cleanup().code == ErrorCode.BUSY
+            assert not arbiter.attach_workspace("too early", FakeExecutor()).ok
+            response = result.result(0.8)
+            assert not response.ok and response.code == ErrorCode.INTERNAL_ERROR
+            assert "超时" in arbiter.snapshot()["cleanup_error"]
+            assert arbiter.drain_events(sub).events[-1].phase == "failed"
+            assert not arbiter.retry_cleanup().ok
+        finally:
+            resume.set()

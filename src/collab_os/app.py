@@ -20,10 +20,13 @@ from collab_os.workspace import WorkspaceError, WorkspaceHandle, WorkspaceManage
 def _start_standalone(wm: WorkspaceManager, arbiter: ControlArbiter, **options: str) -> WorkspaceHandle:
     """独立模式与自检共用启动栅栏，避免 watchdog 早退后仍发布就绪。"""
     token = arbiter.begin_launch_token()
-    handle = wm.start_workspace(**options)
+    handle = None
     executor = None
     attached = False
     try:
+        handle = wm.start_workspace(**options)
+        if not arbiter.bind_launch_workspace(token, handle.workspace_id):
+            raise WorkspaceError("工作区启动已取消")
         if handle.exited.is_set():
             raise WorkspaceError("Xephyr 在挂载前退出")
         executor = GuardedX11Executor(handle.display_str, handle.xauth_path)
@@ -39,6 +42,8 @@ def _start_standalone(wm: WorkspaceManager, arbiter: ControlArbiter, **options: 
         return handle
     finally:
         if not attached:
+            arbiter.cancel_launch_token(token)
+        if not attached and handle is not None:
             try:
                 if executor is not None:
                     executor.close()
@@ -56,6 +61,7 @@ def _run_self_test(config: WorkspaceConfig) -> int:
         trial_label="E6_self_test",
         on_emergency_stop=wm.stop_all,
     )
+    arbiter.set_handback_reset_ime_callback(wm.reset_input_method_for_agent)
     wm._on_xephyr_exit = arbiter.emergency_stop
 
     report: dict[str, object] = {
@@ -167,6 +173,7 @@ def main(argv: list[str] | None = None) -> int:
         log_path=config.log_path,
         on_emergency_stop=wm.stop_all,
     )
+    arbiter.set_handback_reset_ime_callback(wm.reset_input_method_for_agent)
     wm._on_xephyr_exit = arbiter.emergency_stop
 
     mcp_server = CollabMcpServer(arbiter, host=config.mcp_host, port=config.mcp_port)

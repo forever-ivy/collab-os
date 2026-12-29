@@ -6,7 +6,9 @@ import os
 import signal
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -51,6 +53,8 @@ def desktop(monkeypatch):
             Path(cmd[2]).touch()
         if cmd[:2] == ["/bin/gsettings", "get"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="['xkb:us::eng', 'libpinyin']")
+        if cmd[:2] == ["/bin/ibus", "list-engine"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="xkb:us::eng - English\nlibpinyin - Intelligent Pinyin")
         return subprocess.CompletedProcess(cmd, 0, stdout="libpinyin - Intelligent Pinyin")
 
     def terminate(mp):
@@ -85,6 +89,7 @@ def test_bad_parent_rejected_before_resolving_host_or_starting_processes(xid):
 def test_parent_is_optional_and_keyword_only():
     handle = WorkspaceHandle("old", 99, ":99", "/auth", "/dir", "mousepad", 100, 80)
     assert handle.parent_xid is None
+    assert handle.ime_warning == ""
     with pytest.raises(TypeError):
         WorkspaceManager().start_workspace("mousepad", None, 123)
 
@@ -117,6 +122,7 @@ def test_standalone_preserves_original_command_and_dbus_wrapper(desktop):
 def test_embedding_argument_order_real_geometry_and_isolated_ime(desktop, xid):
     manager = desktop.wm
     handle = manager.start_workspace("firefox", "about:blank", parent_xid=xid)
+    assert handle.ime_warning == ""
     assert handle.parent_xid == xid and not hasattr(manager.config, "parent_xid")
     assert (handle.screen_width, handle.screen_height) == (720, 480)
     assert manager._wait_app_window.call_args.kwargs["screen_size"] == (720, 480)
@@ -174,6 +180,7 @@ def test_no_ime_or_private_bus_uses_application_session_and_configured_size(desk
     desktop.missing.add(missing)
     desktop.wm._wait_xephyr_ready.return_value = None
     handle = desktop.wm.start_workspace(parent_xid=22)
+    assert missing in handle.ime_warning
     assert (handle.screen_width, handle.screen_height) == (800, 600)
     assert list(desktop.spawned) == ["xephyr", "openbox", "mousepad"]
     app = desktop.spawned["mousepad"]
@@ -299,8 +306,8 @@ def test_borderless_embedded_openbox_uses_private_rc_and_preserves_bindings(desk
     assert desktop.spawned["openbox"].cmd == ["/bin/openbox", "--config-file", str(rc)]
     root = ET.parse(rc).getroot()
     assert root.tag == "{http://openbox.org/3.4/rc}openbox_config"
-    rule = root.find("./{*}applications/{*}application[@class='*']")
-    assert rule is not None
+    (rule,) = root.findall("./{*}applications/{*}application")
+    assert rule.attrib == {"type": "normal"}
     assert rule.findtext("{*}decor") == "no" and rule.findtext("{*}maximized") == "true"
     if template:
         assert root.find("./{*}keyboard/{*}keybind[@key='A-Tab']") is not None
@@ -312,7 +319,8 @@ def test_failed_ibus_socket_never_publishes_stale_ime_variables(desktop, monkeyp
     monkeypatch.setenv("QT_IM_MODULE", "host-ime")
     monkeypatch.setenv("XMODIFIERS", "@im=host")
     desktop.wm._wait_socket.side_effect = [True, False]
-    desktop.wm.start_workspace(parent_xid=1)
+    handle = desktop.wm.start_workspace(parent_xid=1)
+    assert "IBus" in handle.ime_warning and desktop.terminated == ["ibus"]
     for role in ("mousepad", "openbox"):
         env = desktop.spawned[role].env
         assert env["DBUS_SESSION_BUS_ADDRESS"].endswith("/bus")
@@ -384,6 +392,7 @@ def test_watchdog_before_attach_invalidates_token_and_old_id_cannot_stop_live_wo
     manager = WorkspaceManager(on_xephyr_exit=arbiter.emergency_stop)
     manager._handle = WorkspaceHandle("gone", 99, ":99", "/auth", "/dir", "mousepad", 100, 80)
     token = arbiter.begin_launch_token()
+    assert arbiter.bind_launch_workspace(token, "gone")
     manager._watch_xephyr(Mock(), "gone")
     assert manager.handle.exited.is_set()
     assert arbiter.attach_workspace("gone", FakeExecutor(), launch_token=token).code == ErrorCode.STOPPED
@@ -404,7 +413,170 @@ def test_timeout_kills_only_managed_xephyr_before_regular_reaping(desktop, monke
         calls.append((pgid, sig, list(desktop.terminated), executor.closed))
 
     monkeypatch.setattr(workspace.os, "killpg", killpg)
-    assert arbiter.request_takeover().code == ErrorCode.HANDOFF_TIMEOUT
+    result = arbiter.request_takeover()
+    assert result.code == ErrorCode.HANDOFF_TIMEOUT
+    assert result.data["cleanup_ok"] and not result.data["cleanup_error"]
+    assert arbiter.snapshot()["cleanup_ok"] and "release_warning" in arbiter.recent_events()[-1].detail
     assert calls == [(desktop.spawned["xephyr"].proc.pid, signal.SIGKILL, [], False)]
     assert desktop.terminated == list(reversed(desktop.spawned)) and executor.closed
     assert not desktop.wm.last_residual_pids
+
+
+@pytest.mark.parametrize("failure", ["config", "exited", "bus_exited", "missing_cli", "no_pinyin", "no_us", "settings"])
+def test_ibus_failure_reaps_daemon_before_publishing_clean_environment(desktop, monkeypatch, failure):
+    monkeypatch.setenv("QT_IM_MODULE", "host")
+    monkeypatch.setenv("XMODIFIERS", "@im=host")
+    manager = desktop.wm
+    if failure == "config":
+        monkeypatch.setattr(manager, "_configure_ibus", Mock(side_effect=RuntimeError("配置失败")))
+    elif failure in ("exited", "bus_exited"):
+        def die(_env):
+            desktop.spawned["dbus" if failure == "bus_exited" else "ibus"].proc.poll.return_value = 1
+
+        monkeypatch.setattr(manager, "_configure_ibus", die)
+    elif failure == "missing_cli":
+        desktop.missing.add("ibus")
+    else:
+        original = workspace.subprocess.run
+
+        def run(cmd, **kwargs):
+            if failure == "settings" and cmd[0] == "/bin/gsettings":
+                raise subprocess.CalledProcessError(1, cmd)
+            if cmd[1] == "list-engine":
+                return subprocess.CompletedProcess(cmd, 0, stdout="libpinyin" if failure == "no_us" else "xkb:us::eng")
+            return original(cmd, **kwargs)
+
+        monkeypatch.setattr(workspace.subprocess, "run", run)
+
+    handle = manager.start_workspace(parent_xid=123)
+    assert "中文输入法不可用" in handle.ime_warning
+    assert desktop.terminated == ["ibus"] and "ibus" not in [p.role for p in manager.process_tree()]
+    for role in ("openbox", "mousepad"):
+        env = desktop.spawned[role].env
+        assert not {"IBUS_ADDRESS", "IBUS_ADDRESS_FILE", "GTK_IM_MODULE", "QT_IM_MODULE", "XMODIFIERS"} & env.keys()
+        if failure == "bus_exited":
+            assert "DBUS_SESSION_BUS_ADDRESS" not in env
+        else:
+            assert env["DBUS_SESSION_BUS_ADDRESS"].startswith(f"unix:path={handle.runtime_dir}/")
+    assert manager.reset_input_method_for_agent() == (True, "")
+    assert os.environ["IBUS_ADDRESS"] == "unix:path=/host/ibus"
+    manager.stop_all()
+    assert desktop.terminated.count("ibus") == 1
+
+
+@pytest.mark.parametrize("initial", ["libpinyin", "xkb:us::eng"])
+def test_ime_reset_uses_private_env_and_common_deadline_then_verifies_engine(desktop, monkeypatch, initial):
+    manager = desktop.wm
+    assert manager.reset_input_method_for_agent() == (True, "")
+    manager.start_workspace(parent_xid=123)
+    observed = []
+    budgets = []
+    engines = iter([initial, "xkb:us::eng"])
+
+    def run(cmd, *, env, timeout, check, **kwargs):
+        assert env == desktop.spawned["ibus"].env and check
+        observed.append(cmd)
+        budgets.append(timeout)
+        output = next(engines) + "\n" if cmd == ["/bin/ibus", "engine"] else ""
+        return subprocess.CompletedProcess(cmd, 0, stdout=output)
+
+    monkeypatch.setattr(workspace.subprocess, "run", run)
+    assert manager.reset_input_method_for_agent(0.8) == (True, "")
+    manager.stop_all()
+    assert manager.reset_input_method_for_agent() == (True, "")
+    probe = ["/bin/ibus", "engine"]
+    escape = [["/bin/xdotool", "key", "Escape"]] if initial == "libpinyin" else []
+    assert observed == [probe, *escape, [*probe, "xkb:us::eng"], probe]
+    assert 0 < budgets[-1] <= budgets[0] <= 0.8 and budgets == sorted(budgets, reverse=True)
+
+
+@pytest.mark.parametrize("failure", ["wrong_engine", "timeout", "deadline", "dead", "missing_escape", "failed"])
+def test_ime_reset_never_claims_success_without_engine_confirmation(desktop, monkeypatch, failure):
+    manager = desktop.wm
+    manager.start_workspace(parent_xid=123)
+    if failure == "timeout":
+        monkeypatch.setattr(workspace.subprocess, "run", Mock(side_effect=subprocess.TimeoutExpired("ibus", 0.1)))
+    if failure == "dead":
+        desktop.spawned["ibus"].proc.poll.return_value = 1
+    if failure == "missing_escape":
+        desktop.missing.add("xdotool")
+    if failure == "failed":
+        monkeypatch.setattr(workspace.subprocess, "run", Mock(side_effect=subprocess.CalledProcessError(1, "ibus")))
+    ok, reason = manager.reset_input_method_for_agent(0 if failure == "deadline" else 0.5)
+    assert not ok and reason
+    if failure == "wrong_engine":
+        assert "xkb:us::eng" in reason and "libpinyin" in reason
+
+
+def test_stop_lock_timeout_does_not_drop_handle_or_processes(desktop):
+    manager = desktop.wm
+    handle = manager.start_workspace(parent_xid=123)
+    with ThreadPoolExecutor(1) as pool, manager._op_lock:
+        start = time.monotonic()
+        result = pool.submit(manager.stop_all, timeout_sec=0.03).result(0.6)
+        assert time.monotonic() - start < 0.6
+        assert not result["cleanup_ok"] and "超时" in result["cleanup_error"]
+        assert manager.handle is handle and not desktop.terminated
+    assert manager.stop_all(timeout_sec=0.1)["cleanup_ok"]
+
+
+def test_retry_rechecks_proc_and_signals_surviving_group_after_handle_cleared(monkeypatch):
+    from io import StringIO
+
+    manager = WorkspaceManager()
+    manager._handle = WorkspaceHandle("ws", 78912345, ":78912345", "/auth", "", "mousepad", 100, 80)
+    manager._managed.append(workspace._ManagedProc("mousepad", Mock(returncode=0), 404, "mousepad"))
+    monkeypatch.setattr(manager, "_terminate_process_group", Mock())
+    monkeypatch.setattr(workspace.time, "sleep", lambda _: None)
+    alive = True
+    scanned = []
+    sent = []
+
+    def listdir(path):
+        assert path == "/proc"
+        scanned.append(alive)
+        return ["413", "414", "415", "net"]
+
+    def read_stat(path, *_args, **_kwargs):
+        pid = int(path.split("/")[2])
+        group = 404 if pid != 415 else 405
+        state = "S" if alive and pid != 414 else "Z"
+        return StringIO(f"{pid} (child) name) {state} 1 {group} 0")
+
+    def signal_group(group, sig):
+        nonlocal alive
+        sent.append((group, sig))
+        if len(sent) == 5:
+            alive = False
+
+    monkeypatch.setattr(workspace.os, "listdir", listdir)
+    monkeypatch.setattr(workspace, "open", read_stat, raising=False)
+    monkeypatch.setattr(workspace.os, "killpg", signal_group)
+    arbiter = ControlArbiter(on_emergency_stop=manager.stop_all)
+    assert arbiter.attach_workspace("ws", FakeExecutor()).ok
+    first = arbiter.emergency_stop()
+    assert first.data["residual_pids"] == [413] and not arbiter.snapshot()["cleanup_ok"]
+    assert manager.handle is None and not manager.process_tree()
+    assert manager._pending_pgids == {"mousepad": 404}
+    with pytest.raises(WorkspaceError, match="未回收"):
+        manager.start_workspace()
+    retry = arbiter.retry_cleanup()
+    assert not retry.ok and retry.data["residual_pids"] == [413]
+    assert manager._pending_pgids == {"mousepad": 404} and manager.last_residual_pids == [413]
+    assert arbiter.retry_cleanup().ok and not manager._pending_pgids and not manager.last_residual_pids
+    assert arbiter.snapshot()["cleanup_ok"] and arbiter.snapshot()["cleanup_error"] == ""
+    assert sent == [(404, signal.SIGKILL)] + [(404, signal.SIGTERM), (404, signal.SIGKILL)] * 2
+    assert scanned == [True] * 7 + [False]
+    assert manager.stop_all()["cleanup_ok"] and len(sent) == 5
+
+
+def test_unreadable_proc_keeps_pending_group_for_later_verification(monkeypatch):
+    manager = WorkspaceManager()
+    manager._pending_pgids = {"mousepad": 404}
+    scan = Mock(side_effect=[PermissionError("cannot scan"), []])
+    monkeypatch.setattr(workspace, "_pids_in_pgid", scan)
+    result = manager.stop_all()
+    assert not result["cleanup_ok"] and "cannot scan" in result["cleanup_error"]
+    assert manager._pending_pgids == {"mousepad": 404}
+    assert manager.stop_all()["cleanup_ok"] and not manager._pending_pgids
+    assert scan.call_count == 2

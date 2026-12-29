@@ -22,6 +22,7 @@ def services(monkeypatch):
         workspace_id="ws-cli", display_str=":99", xauth_path="/test/Xauthority", exited=threading.Event()
     )
     manager.stop_all.return_value = {}
+    manager.reset_input_method_for_agent.return_value = (True, "")
     server = Mock(endpoint_url="http://127.0.0.1:18765/mcp")
     server_cls = Mock(return_value=server)
     monkeypatch.setattr(app, "WorkspaceManager", Mock(return_value=manager))
@@ -110,6 +111,11 @@ def test_codex_options_and_signal_only_sets_shutdown_event(monkeypatch, services
             assert arbiter.snapshot()["state"] == "IDLE"
             services.manager.stop_all.assert_not_called()
             services.server.stop.assert_not_called()
+        assert arbiter.request_takeover().ok
+        workspace_manager.reset_input_method_for_agent.return_value = (False, "私有 IBus 未响应")
+        assert not arbiter.handback().ok
+        assert arbiter.snapshot()["state"] == "HUMAN_CONTROL"
+        workspace_manager.reset_input_method_for_agent.assert_called_once()
         return 23
 
     module.run_codex_ui = run
@@ -170,4 +176,14 @@ def test_self_test_fails_on_cleanup_error_even_without_residual_pids(services, c
     services.manager.stop_all.side_effect = OSError("cleanup failed")
     assert app.main(["--self-test"]) == 1
     assert "cleanup failed" in capsys.readouterr().err
+    services.manager.reset_input_method_for_agent.assert_called_once()
     services.server.start.assert_not_called()
+
+
+def test_failed_standalone_start_revokes_its_launch_token(services):
+    arbiter = app.ControlArbiter()
+    services.manager.start_workspace.side_effect = app.WorkspaceError("启动失败")
+    with pytest.raises(app.WorkspaceError, match="启动失败"):
+        app._start_standalone(services.manager, arbiter)
+    assert not arbiter.bind_launch_workspace(1, "late")
+    services.manager.stop_all.assert_not_called()
