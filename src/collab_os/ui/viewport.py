@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from importlib.util import find_spec
 from math import ceil, isfinite
 
+from .theme import GUTTER, HUD_HEIGHT, SHADOW
+
 
 @dataclass(frozen=True, slots=True)
 class ViewportTransform:
@@ -37,6 +39,12 @@ class ViewportTransform:
         # Reserve the last partial logical pixel. Never resize the X11 child.
         return ceil(self.content_width), ceil(self.content_height)
 
+    def window_size(self, *, glass: bool) -> tuple[int, int]:
+        """Exact fit for an unscrolled native surface and a single title row."""
+        width, height = self.logical_size
+        margin = 2 * (GUTTER + (SHADOW if glass else 0))
+        return width + margin, height + margin + HUD_HEIGHT
+
     def map_point(self, x: int, y: int) -> tuple[float, float]:
         if (
             type(x) is not int
@@ -63,12 +71,13 @@ class ViewportTransform:
 
 # Keep the transform usable by core-only installations.
 if find_spec("PySide6") is not None:
-    from PySide6.QtCore import QEvent, QPoint, QRect, Qt, Signal
-    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, Qt, Signal
+    from PySide6.QtGui import QColor, QGuiApplication, QPainter, QRadialGradient
     from PySide6.QtWidgets import (
         QFrame,
         QLabel,
         QScrollArea,
+        QSizePolicy,
         QStackedLayout,
         QVBoxLayout,
         QWidget,
@@ -79,6 +88,19 @@ if find_spec("PySide6") is not None:
     from .hud import Segment, button
     from .orb_widget import OrbWidget
     from .x11_host import HostError, X11Host
+
+    class _Backdrop(QWidget):
+        def paintEvent(self, event):
+            with QPainter(self) as painter:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                rect = QRectF(self.rect())
+                glow = QRadialGradient(rect.center(), max(rect.width(), rect.height()) * 0.64)
+                glow.setColorAt(0, QColor("#142339"))
+                glow.setColorAt(0.48, QColor("#101925"))
+                glow.setColorAt(1, QColor("#0B0E14"))
+                painter.setBrush(glow)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawRoundedRect(rect, 12, 12)
 
     class NativeViewport(QWidget):
         geometryChanged = Signal()
@@ -94,32 +116,49 @@ if find_spec("PySide6") is not None:
             self.invalid = False
             self.resolution = (1024, 680)
             self.pages = QStackedLayout(self)
-            welcome = QWidget()
-            center = QVBoxLayout(welcome)
-            center.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            card = QFrame(objectName="welcome")
-            card.setMinimumWidth(336)
-            layout = QVBoxLayout(card)
-            layout.setContentsMargins(32, 16, 32, 32)
-            layout.setSpacing(12)
-            self.orb = OrbWidget(size=96)
+            self.welcome = _Backdrop()
+            center = QVBoxLayout(self.welcome)
+            center.setContentsMargins(12, 10, 12, 10)
+            center.setSpacing(0)
+            center.addStretch()
+            self.orb = OrbWidget(size=54)
             self.orb.set_state(State.AGENT_RUNNING)
             self.apps = Segment()
+            self.apps.setFixedWidth(206)
             self.start = button("启动工作区", "primary")
             self.start.setFixedSize(206, 38)
-            self.caption = QLabel("选择应用，开启人机协作", objectName="muted")
-            for item in (
-                self.orb,
-                QLabel("协作工作区", objectName="headline"),
-                self.caption,
-                self.apps,
-                self.start,
+            self.start.setStyleSheet("border-radius: 19px; font-size: 14px")
+            self.caption = QLabel("独立 Linux 虚拟桌面 · 随时点击画面接管或按 Esc 急停", objectName="muted")
+            for gap, item in (
+                (0, self.orb),
+                (6, QLabel("Collab OS", objectName="headline")),
+                (5, self.caption),
+                (22, self.apps),
+                (12, self.start),
             ):
-                if item is self.apps:
-                    layout.addSpacing(9)
-                layout.addWidget(item, 0, Qt.AlignmentFlag.AlignHCenter)
-            center.addWidget(card)
-            self.pages.addWidget(welcome)
+                center.addSpacing(gap)
+                center.addWidget(item, 0, Qt.AlignmentFlag.AlignHCenter)
+            self.error = QLabel(objectName="launchError")
+            self.error.setTextFormat(Qt.TextFormat.PlainText)
+            self.error.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            self.error.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.error.setMaximumWidth(460)
+            self.error.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            self.error.hide()
+            center.addSpacing(12)
+            center.addWidget(self.error, 0, Qt.AlignmentFlag.AlignHCenter)
+            center.addStretch()
+            self.pages.addWidget(self.welcome)
+
+            self.loading = _Backdrop()
+            loading = QVBoxLayout(self.loading)
+            loading.setSpacing(16)
+            loading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.loading_orb = OrbWidget(size=64)
+            self.loading_orb.set_state(State.AGENT_RUNNING)
+            loading.addWidget(self.loading_orb, 0, Qt.AlignmentFlag.AlignHCenter)
+            loading.addWidget(QLabel("正在初始化独立工作区与安全门禁…", objectName="heading"))
+            self.pages.addWidget(self.loading)
 
             self.scroll = QScrollArea()
             self.scroll.setWidgetResizable(False)
@@ -127,6 +166,7 @@ if find_spec("PySide6") is not None:
             self.scroll.setFrameShape(QFrame.Shape.NoFrame)
             self.scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             self.surface = QWidget()
+            self.surface.setStyleSheet("background: #0B0E14")
             self.surface.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
             self.surface.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             self.scroll.setWidget(self.surface)
@@ -172,7 +212,10 @@ if find_spec("PySide6") is not None:
                 raise HostError("工作区尺寸无效或原生父窗仍在使用")
             self.resolution = width, height
             self.invalid = False
-            self.pages.setCurrentWidget(self.scroll)
+            self.error.hide()
+            self.start.setText("启动工作区")
+            self.pages.setCurrentWidget(self.loading)
+            # Keep the XID alive underneath the hidden scroll page until attach.
             self.surface.show()
             self.sync_size()
             self.pages.activate()
@@ -196,6 +239,7 @@ if find_spec("PySide6") is not None:
             ):
                 raise HostError("嵌入父窗或工作区分辨率不匹配，已请求急停")
             self.workspace_id = handle.workspace_id
+            self.pages.setCurrentWidget(self.scroll)
             self.geometryChanged.emit()
 
         def set_input_blocked(self, blocked: bool) -> None:
@@ -232,8 +276,19 @@ if find_spec("PySide6") is not None:
                 *self.resolution, self.surface.devicePixelRatioF(), scroll_x=offset.x(), scroll_y=offset.y()
             )
 
+        def show_error(self, text):
+            self.pages.setCurrentWidget(self.welcome)
+            self.start.setText("重试启动工作区")
+            self.error.setToolTip(text)
+            self.error.setText(
+                self.error.fontMetrics().elidedText(
+                    "启动失败 · " + " ".join(text.split()), Qt.TextElideMode.ElideRight, 416
+                )
+            )
+            self.error.show()
+
         def release_host(self) -> None:
             self.parent_xid = self.workspace_id = None
             self.host.release()
             self.blocked = True
-            self.pages.setCurrentIndex(0)
+            self.pages.setCurrentWidget(self.welcome)

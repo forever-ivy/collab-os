@@ -43,6 +43,22 @@ def test_nonuniform_scale_and_margins():
     assert t.map_point(799, 599) == (420.75, 180.875)
 
 
+@pytest.mark.parametrize(
+    "dpr,opaque,glass",
+    [
+        (1, (1042, 746), (1070, 774)),
+        (1.25, (838, 610), (866, 638)),
+        (2, (530, 406), (558, 434)),
+    ],
+)
+def test_frameless_shell_reserves_one_hud_and_optional_shadow(dpr, opaque, glass):
+    transform = ViewportTransform.from_dpr(1024, 680, dpr)
+    assert transform.window_size(glass=False) == opaque
+    assert transform.window_size(glass=True) == glass
+    # Neither the title nor the shadow may shift the overlay inside the viewport.
+    assert transform.map_point(0, 0) == (0.5 / dpr, 0.5 / dpr)
+
+
 @pytest.mark.parametrize("dpr", [1, 1.25, 1.5, 2])
 def test_scrolled_overlay_clips_in_logical_units(dpr):
     t = ViewportTransform.from_dpr(1024, 680, dpr, scroll_x=40, scroll_y=20)

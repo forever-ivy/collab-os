@@ -4,19 +4,19 @@ from dataclasses import dataclass
 
 from collab_os.models import ControlState as State
 
-CANVAS = "#0E1014"
-SURFACE = "#161920"
-LINE = "#2A2E37"
+CANVAS = "#101218"
 TEXT = "#F3F5FA"
-MUTED = "#9BA4B6"
+MUTED = "#A4ADBE"
 BLUE = "#339CFF"
-RED = "#FF717D"
+RED = "#FCA5A5"
 DRAWER_WIDTH = 348
-GUTTER = 10
+SHADOW = 14
+GUTTER = 9
+HUD_HEIGHT = 48
 FRAME_MS = 17
 MOVE_MS = 180
-RIPPLE_MS = 420
-TOAST_MS = 1800
+RIPPLE_MS = 540
+TOAST_MS = 2200
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,10 +29,10 @@ class Appearance:
 
 STATES = {
     State.STOPPED: Appearance("#71717A", "工作区已停止", "停止"),
-    State.IDLE: Appearance("#38BDF8", "工作区就绪 · 等待智能体观察", "就绪", 3600),
-    State.AGENT_RUNNING: Appearance(BLUE, "智能体正在操作工作区 · 按 Esc 急停", "智能体", 2400),
-    State.HANDOFF_PENDING: Appearance("#F59E0B", "正在交接，等待在途动作收尾…", "交接中", 1200),
-    State.HUMAN_CONTROL: Appearance("#22C55E", "你已接管控制权 · 可直接操作", "人工"),
+    State.IDLE: Appearance("#38BDF8", "工作区就绪", "就绪", 4200),
+    State.AGENT_RUNNING: Appearance(BLUE, "智能体正在操作", "智能体", 3000),
+    State.HANDOFF_PENDING: Appearance("#F59E0B", "正在交接…", "交接中", 1600),
+    State.HUMAN_CONTROL: Appearance("#22C55E", "你已接管控制权", "人工"),
 }
 TAKEOVER_STATES = (State.IDLE, State.AGENT_RUNNING)
 GUARD_MESSAGES = {
@@ -47,41 +47,54 @@ def guard_message(code: str) -> str:
 
 
 STYLE = f"""
-QMainWindow, #shell {{ background: {CANVAS}; }}
-#shell {{ border-radius: 18px; }}
-QWidget {{ color: {TEXT}; font: 13px "Noto Sans CJK SC", "PingFang SC", sans-serif; }}
+QWidget {{ color: {TEXT}; font: 13px "Inter", "Noto Sans CJK SC", "PingFang SC", sans-serif; }}
 QLabel {{ background: transparent; border: none; }}
-#hud, #card, #welcome {{ background: {SURFACE}; border: 1px solid {LINE}; }}
-#hud {{ border-radius: 28px; }}
-#card {{ border-radius: 14px; }}
-#welcome {{ border-radius: 22px; }}
-#headline {{ font-weight: 600; font-size: 21px; }}
-#heading {{ font-weight: 600; font-size: 14px; }}
+#card {{
+    background: rgba(255,255,255,0.035); border-radius: 14px;
+    border: 1px solid rgba(255,255,255,0.08);
+}}
+#headline {{ font-weight: 600; font-size: 26px; letter-spacing: -0.6px; }}
+#heading {{ font-weight: 600; font-size: 13px; }}
 #muted {{ color: {MUTED}; font-size: 12px; }}
-#segment {{ border-radius: 17px; background: {CANVAS}; border: 1px solid {LINE}; }}
+#keycap {{
+    color: #D2D6DF; font-size: 11px; padding: 0 6px;
+    border: 1px solid rgba(255,255,255,0.14); border-radius: 6px;
+    background: rgba(255,255,255,0.08);
+}}
+#segment {{
+    background: rgba(0,0,0,0.25); border: 1px solid rgba(255,255,255,0.10); border-radius: 12px;
+}}
 QPushButton {{
-    background: transparent; border: 1px solid transparent; border-radius: 16px;
-    padding: 0 13px; font-weight: 500;
+    background: transparent; border: 1px solid transparent; border-radius: 14px;
+    padding: 0 12px; font-weight: 500;
 }}
-QPushButton:hover {{ background: #292E39; }}
-QPushButton:pressed {{ background: #373E4C; }}
-QPushButton:checked {{ background: #293242; color: #B8DBFF; }}
+QPushButton:hover {{ background: rgba(255,255,255,0.08); }}
+QPushButton:pressed, QPushButton:checked {{ background: rgba(255,255,255,0.14); }}
 QPushButton:focus {{ border-color: {BLUE}; }}
-QPushButton#segmentOption {{ color: {MUTED}; padding: 0 10px; border-radius: 14px; }}
-QPushButton#segmentOption:checked {{ color: {TEXT}; background: #2A313F; }}
-QPushButton#primary {{ background: {BLUE}; color: #071424; font-weight: 600; }}
-QPushButton#primary:hover {{ background: #66B6FF; }}
-QPushButton#primary:pressed {{ background: #248BEA; }}
-QPushButton#stop {{ background: #361F27; color: #FF929B; border-color: #532830; }}
-QPushButton#stop:hover {{ background: #51252F; }}
+QPushButton#segmentOption {{ color: {MUTED}; padding: 0 10px; border-radius: 9px; font-size: 12px; }}
+QPushButton#segmentOption:checked {{
+    color: {TEXT}; border-color: rgba(255,255,255,0.10);
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #3A414D,stop:1 #272D38);
+}}
+QPushButton#primary {{ background: #F8FAFC; color: #0B0D12; font-weight: 600; }}
+QPushButton#primary:hover {{ background: #FFFFFF; }}
+QPushButton#primary:pressed {{ background: #DDE3ED; }}
+QPushButton#stop {{
+    color: {RED}; border-color: rgba(248,113,113,0.34); background: rgba(239,68,68,0.14);
+}}
+QPushButton#stop:hover {{ background: rgba(239,68,68,0.24); }}
 QPushButton#icon {{ padding: 0; }}
+QPushButton#icon:checked {{ border-color: rgba(255,255,255,0.13); }}
 QPushButton:disabled, QPushButton#primary:disabled {{
-    color: #8994A5; background: #202632; border: none;
+    color: #8994A5; background: rgba(255,255,255,0.06); border: none;
 }}
-#toast {{
-    background: #311E25; border: 1px solid #63313E; border-radius: 10px;
-    color: #FFADB5; padding: 6px 12px;
+#notice, #launchError {{
+    border: 1px solid rgba(248,113,113,0.34); color: #FFC2C2;
+    font-size: 12px; padding: 2px 8px; border-radius: 12px;
+    background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
+        stop:0 rgba(110,47,57,0.62),stop:1 rgba(92,32,45,0.46));
 }}
+#launchError {{ background: rgba(239,68,68,0.12); padding: 5px 12px; }}
 QScrollArea, QListWidget, QTextEdit {{
     border: none; background: transparent; selection-background-color: #24548A;
 }}
@@ -92,4 +105,8 @@ QScrollBar::handle {{ border-radius: 4px; background: #3D4553; min-height: 20px;
 QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 QToolTip {{ color: {TEXT}; background: #232833; padding: 4px; border: 1px solid #414857; }}
+QMessageBox {{ background: {CANVAS}; }}
+QMessageBox QPushButton {{
+    background: #F8FAFC; color: #0B0D12; border-radius: 14px; min-height: 28px;
+}}
 """

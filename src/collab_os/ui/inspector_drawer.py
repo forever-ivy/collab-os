@@ -5,7 +5,14 @@ from __future__ import annotations
 import time
 
 from PySide6.QtCore import QEasingCurve, QRectF, QSize, Qt, QVariantAnimation, Signal
-from PySide6.QtGui import QColor, QPainter, QPen, QTextOption
+from PySide6.QtGui import (
+    QColor,
+    QPainter,
+    QPen,
+    QTextCharFormat,
+    QTextCursor,
+    QTextOption,
+)
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -71,46 +78,38 @@ class _Value(QTextEdit):
 
 
 class _Flow(QWidget):
-    """Two entry points to takeover, a return path, and an independent stop node."""
+    """A compact state rail. The line below it records the actual transition."""
+
+    stages = (State.STOPPED, State.IDLE, State.AGENT_RUNNING, State.HANDOFF_PENDING, State.HUMAN_CONTROL)
 
     def __init__(self):
         super().__init__()
         self.state = State.STOPPED
-        self.setFixedHeight(127)
+        self.setFixedHeight(42)
 
     def paintEvent(self, event):
-        with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            w = self.width()
-            nodes = {
-                State.IDLE: QRectF(1, 3, 65, 26),
-                State.AGENT_RUNNING: QRectF(w - 106, 3, 82, 26),
-                State.HANDOFF_PENDING: QRectF(w / 2 - 40, 49, 80, 26),
-                State.HUMAN_CONTROL: QRectF(w / 2 - 40, 97, 80, 26),
-                State.STOPPED: QRectF(1, 97, 61, 26),
-            }
-            painter.setPen(QPen(QColor("#566275"), 1.3))
-            painter.drawLine(35, 28, w // 2 - 24, 50)
-            painter.drawLine(w - 66, 28, w // 2 + 24, 50)
-            painter.drawLine(w // 2, 75, w // 2, 97)
-            painter.drawLine(w // 2 + 40, 110, w - 9, 110)
-            painter.drawLine(w - 9, 110, w - 9, 16)
-            painter.drawLine(w - 9, 16, w - 24, 16)
-            painter.drawLine(w - 24, 16, w - 19, 12)
-            painter.drawLine(w - 24, 16, w - 19, 20)
-            painter.setPen(QColor(MUTED))
-            painter.drawText(QRectF(66, 3, w - 172, 26), Qt.AlignmentFlag.AlignCenter, "观察 →")
-            painter.drawText(w // 2 + 7, 91, "↓")
-            painter.drawText(w - 47, 102, "交还")
-            painter.drawText(6, 89, "急停 ↓")
-            for state, rect in nodes.items():
-                colour = STATES[state].colour
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            font = p.font()
+            font.setPixelSize(12)
+            p.setFont(font)
+            sizes = [p.fontMetrics().horizontalAdvance(STATES[state].short) for state in self.stages]
+            extra = (self.width() - sum(sizes) - 26) / len(sizes)
+            left = 1
+            for i, (state, width) in enumerate(zip(self.stages, sizes)):
+                appearance = STATES[state]
                 active = self.state == state
-                painter.setPen(QPen(tint(colour, 230 if active else 65), 1))
-                painter.setBrush(tint(colour, 55 if active else 12))
-                painter.drawRoundedRect(rect, 10, 10)
-                painter.setPen(QColor(TEXT if active else MUTED))
-                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, STATES[state].short)
+                rect = QRectF(left, 8, width + extra, 26)
+                if i:
+                    p.setPen(QPen(tint("#FFFFFF", 35), 1))
+                    p.drawLine(int(left - 6), 21, int(left), 21)
+                colour = appearance.colour if active else "#FFFFFF"
+                p.setPen(QPen(tint(colour, 123 if active else 19), 1))
+                p.setBrush(tint(colour, 52 if active else 7))
+                p.drawRoundedRect(rect, 13, 13)
+                p.setPen(QColor(TEXT if active else MUTED))
+                p.drawText(rect, Qt.AlignmentFlag.AlignCenter, appearance.short)
+                left = rect.right() + 6
 
 
 class _EventDelegate(QStyledItemDelegate):
@@ -133,10 +132,10 @@ class _EventDelegate(QStyledItemDelegate):
         w = option.rect.width()
         painter.setPen(QColor(MUTED))
         painter.drawText(0, 14, index.data())
-        area = QRectF(w - 47, 0, 46, 21)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(tint(colour, 32))
-        painter.drawRoundedRect(area, 8, 8)
+        area = QRectF(w - 47, 1, 46, 20)
+        painter.setPen(QPen(tint(colour, 49), 1))
+        painter.setBrush(tint(colour, 24))
+        painter.drawRoundedRect(area, 10, 10)
         painter.setPen(QColor(colour))
         painter.drawText(area, Qt.AlignmentFlag.AlignCenter, badge)
         painter.setPen(QColor(TEXT))
@@ -172,15 +171,16 @@ class InspectorDrawer(QWidget):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         outer.addWidget(scroll)
         body = QWidget()
-        body.setStyleSheet("QWidget#drawerBody { background: #0E1014; }")
-        body.setObjectName("drawerBody")
         self.stack = QVBoxLayout(body)
-        self.stack.setContentsMargins(8, 0, 4, 0)
+        self.stack.setContentsMargins(2, 9, 10, 9)
         self.stack.setSpacing(9)
         scroll.setWidget(body)
+        body.setAutoFillBackground(False)
 
         self.gen = QLabel()
-        self.gen.setStyleSheet("color: #94CBFF; background: #1D334D; padding: 3px 9px; border-radius: 9px")
+        self.gen.setStyleSheet(
+            "color: #AACFFF; background: rgba(51,156,255,0.13); padding: 3px 9px; border-radius: 10px"
+        )
         flow = self._card("控制权流转", self.gen)
         self.flow = _Flow()
         flow.addWidget(self.flow)
@@ -194,6 +194,7 @@ class InspectorDrawer(QWidget):
             ledger.addWidget(self.values[field])
         self.values["MCP URL"].display(mcp_url)
 
+        self._process_rows = None
         self.processes = _Value()
         self._card("受管进程组").addWidget(self.processes)
         self.set_processes([])
@@ -255,14 +256,29 @@ class InspectorDrawer(QWidget):
             self.values[field].display(snapshot.get(field))
 
     def set_processes(self, records):
-        lines = []
-        for record in records:
-            status = "运行中" if record.alive else "已退出"
-            lines.append(
-                f"{record.role} · {status} · exit {record.exit_status if record.exit_status is not None else '—'}"
-                f"\nPID {record.pid}   PPID {record.ppid}   PGID {record.pgid}"
-            )
-        self.processes.display("\n\n".join(lines) or "暂无受管进程")
+        # Keep selection intact across identical /proc snapshots.
+        rows = tuple(
+            (record.alive, record.role, record.exit_status, record.pid, record.ppid, record.pgid)
+            for record in records
+        )
+        if rows == self._process_rows:
+            return
+        self._process_rows = rows
+        if not rows:
+            self.processes.display("暂无受管进程")
+            return
+        cursor = QTextCursor(self.processes.document())
+        cursor.select(QTextCursor.SelectionType.Document)
+        cursor.removeSelectedText()
+        for index, (alive, role, code, pid, ppid, pgid) in enumerate(rows):
+            lamp = QTextCharFormat()
+            lamp.setForeground(QColor("#69DFA2" if alive else "#929CAD"))
+            cursor.insertText(("\n\n" if index else "") + "●  ", lamp)
+            status = "运行中" if alive else f"已退出 · exit {code if code is not None else '—'}"
+            cursor.insertText(f"{role} · {status}\n", QTextCharFormat())
+            detail = QTextCharFormat()
+            detail.setForeground(QColor(MUTED))
+            cursor.insertText(f"PID {pid}   PPID {ppid}   PGID {pgid}", detail)
 
     def _filter(self, key):
         for i in range(self.events.count()):

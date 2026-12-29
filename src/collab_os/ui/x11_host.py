@@ -73,13 +73,27 @@ class X11Host(QObject):
         finally:
             self._queued.start(0)
 
-    def register_window(self, xid: int) -> bool:
-        """Grab only on the application's toplevel, including lock combinations."""
-        if not self.available or xid == self._screen.root.id:
-            return False
+    def register_toplevel(self, xid: int) -> bool:
         self.unregister_window()
+        if not self.available or not xid or xid == self._screen.root.id:
+            return False
+        self._top = self._display.create_resource_object("window", xid)
+        return True
+
+    def set_escape_grab_enabled(self, enabled: bool) -> bool:
+        """All lock combinations on our toplevel, or none. Never grab on root."""
+        if not enabled:
+            if self._key and self._top:
+                with suppress(self.errors.ConnectionClosedError, self.errors.XError, OSError):
+                    self._top.ungrab_key(self._key, self.X.AnyModifier, onerror=self.errors.CatchError())
+                    self._display.flush()
+            self._key = None
+            return True
+        if not self._top:
+            return False
+        if self._key:
+            return True
         d, X = self._display, self.X
-        self._top = d.create_resource_object("window", xid)
         try:
             self._key = d.keysym_to_keycode(self.XK.string_to_keysym("Escape"))
             if not self._key:
@@ -96,14 +110,12 @@ class X11Host(QObject):
             self._sync(trap)
             return True
         except (HostError, self.errors.XError, self.errors.ConnectionClosedError, OSError):
+            self.set_escape_grab_enabled(False)
             return False
 
     def unregister_window(self):
-        if self._top and self._key:
-            with suppress(self.errors.ConnectionClosedError, self.errors.XError, OSError):
-                self._top.ungrab_key(self._key, self.X.AnyModifier, onerror=self.errors.CatchError())
-                self._display.flush()
-        self._top = self._key = None
+        self.set_escape_grab_enabled(False)
+        self._top = None
 
     def set_above(self, enabled: bool) -> bool:
         if not self._top:

@@ -6,7 +6,15 @@ from dataclasses import dataclass
 from math import hypot
 
 from PySide6.QtCore import QElapsedTimer, QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPen, QPolygonF
+from PySide6.QtGui import (
+    QColor,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPolygonF,
+    QRadialGradient,
+)
 from PySide6.QtWidgets import QWidget
 
 from collab_os.models import ControlState as State
@@ -18,7 +26,6 @@ from .theme import (
     FRAME_MS,
     MOVE_MS,
     RIPPLE_MS,
-    STATES,
     TAKEOVER_STATES,
     TOAST_MS,
     guard_message,
@@ -56,6 +63,8 @@ class ViewportOverlayWindow(QWidget):
         self.context = None
         self.transform = None
         self.hover = self.taking = self.closed = False
+        self._hover_level = 0.0
+        self._last_frame = 0
         self.clock = QElapsedTimer()
         self.clock.start()
         self.timer = QTimer(self, interval=FRAME_MS)
@@ -64,6 +73,7 @@ class ViewportOverlayWindow(QWidget):
 
     def clear_animations(self):
         self.timer.stop()
+        self._hover_level = float(self.hover)
         self.motion: Motion | None = None
         self.ripples: list[tuple[QPointF, int]] = []
         self.message = self.toast = ""
@@ -94,11 +104,13 @@ class ViewportOverlayWindow(QWidget):
 
     def enterEvent(self, event):
         self.hover = True
-        self.update()
+        self._last_frame = self.clock.elapsed()
+        self._advance()
 
     def leaveEvent(self, event):
         self.hover = False
-        self.update()
+        self._last_frame = self.clock.elapsed()
+        self._advance()
 
     def mousePressEvent(self, event):
         event.accept()
@@ -176,9 +188,20 @@ class ViewportOverlayWindow(QWidget):
 
     def _advance(self):
         now = self.clock.elapsed()
+        step = (now - self._last_frame) / 180
+        self._last_frame = now
+        self._hover_level = (
+            min(1.0, self._hover_level + step) if self.hover else max(0.0, self._hover_level - step)
+        )
+        fading = self._hover_level != float(self.hover)
         self.ripples = [(point, ts) for point, ts in self.ripples if now < ts + RIPPLE_MS]
         moving = self.motion and now < self.motion.start + self.motion.duration
-        if not (moving or self.ripples or now < max(self.toast_until, self.message_until, self.scan_until)):
+        if not self.isVisible() or not (
+            fading
+            or moving
+            or self.ripples
+            or now < max(self.toast_until, self.message_until, self.scan_until)
+        ):
             self.timer.stop()
         elif not self.timer.isActive():
             self.timer.start()
@@ -189,6 +212,7 @@ class ViewportOverlayWindow(QWidget):
 
     def hideEvent(self, event):
         self.hover = False
+        self._hover_level = 0.0
         self.timer.stop()
 
     def shutdown(self) -> None:
@@ -197,18 +221,50 @@ class ViewportOverlayWindow(QWidget):
         self.clear_animations()
 
     def _pill(self, p, label, y, *, alert=False):
-        width = min(self.width() - 16, p.fontMetrics().horizontalAdvance(label) + 36)
-        if width <= 0:
+        padding = 52 if alert else 32
+        width = min(self.width() - 20, p.fontMetrics().horizontalAdvance(label) + padding)
+        if width <= padding:
             return
-        rect = QRectF((self.width() - width) / 2, y, width, 36)
-        fill = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-        fill.setColorAt(0, tint("#792438" if alert else "#383F50", 235))
-        fill.setColorAt(1, tint("#411925" if alert else "#10141D", 222))
-        p.setPen(QPen(tint("#FF95A7" if alert else "#FFFFFF", 95), 1))
-        p.setBrush(fill)
-        p.drawRoundedRect(rect, 18, 18)
+        p.save()
+        rect = QRectF((self.width() - width) / 2, y, width, 34)
+        p.setPen(Qt.PenStyle.NoPen)
+        for d in (7, 5, 3, 1):
+            p.setBrush(QColor(0, 0, 0, 14 - d))
+            p.drawRoundedRect(rect.adjusted(-d, 3 - d, d, 3 + d), 17 + d, 17 + d)
+        p.setPen(QPen(tint("#FF95A7", 105) if alert else QColor(255, 255, 255, 51), 1))
+        p.setBrush(QColor(85, 25, 38, 233) if alert else QColor(14, 16, 22, 222))
+        p.drawRoundedRect(rect, 17, 17)
+        if alert:
+            p.save()
+            p.translate(rect.left() + 21, rect.center().y())
+            shield = QPainterPath(QPointF(0, -7))
+            shield.lineTo(6, -5)
+            shield.cubicTo(6, 2, 5, 4, 0, 7)
+            shield.cubicTo(-5, 4, -6, 2, -6, -5)
+            shield.closeSubpath()
+            p.setPen(QPen(QColor("#FFB3BD"), 1.4))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(shield)
+            p.drawLine(0, -3, 0, 1)
+            p.drawPoint(0, 3)
+            p.restore()
+            rect.adjust(20, 0, 0, 0)
         p.setPen(QColor("#FFF5F6" if alert else "#F4F8FF"))
-        p.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
+        p.drawText(
+            rect,
+            Qt.AlignmentFlag.AlignCenter,
+            p.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight, width - padding),
+        )
+        p.restore()
+
+    def _fog(self, p):
+        w, h = self.width(), self.height()
+        for x, y, dx, dy in ((0, 0, 16, 0), (w, 0, -16, 0), (0, 0, 0, 16), (0, h, 0, -16)):
+            fog = QLinearGradient(x, y, x + dx, y + dy)
+            fog.setColorAt(0, tint(BLUE, 52))
+            fog.setColorAt(0.44, tint(BLUE, 17))
+            fog.setColorAt(1, tint(BLUE, 0))
+            p.fillRect(QRectF(x, y, dx or w, dy or h).normalized(), fog)
 
     def _point(self, source):
         return QPointF(*self.transform.project(source.x(), source.y()))
@@ -219,10 +275,8 @@ class ViewportOverlayWindow(QWidget):
         now = self.clock.elapsed()
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            colour = STATES[self.state].colour
-            for i in range(12):
-                p.setPen(QPen(tint(colour, int(107 * (1 - i / 12) ** 3)), 1.2))
-                p.drawRect(QRectF(self.rect()).adjusted(i + 0.5, i + 0.5, -i - 0.5, -i - 0.5))
+            if self.state in TAKEOVER_STATES:
+                self._fog(p)
             if now < self.scan_until:
                 y = (1 - (self.scan_until - now) / 450) * self.height()
                 light = QLinearGradient(0, y - 60, 0, y)
@@ -231,32 +285,43 @@ class ViewportOverlayWindow(QWidget):
                 p.fillRect(QRectF(0, y - 60, self.width(), 60), light)
             p.setBrush(Qt.BrushStyle.NoBrush)
             for target, start in self.ripples:
-                for delay in (0, 85):
+                for delay in (0, 110):
                     age = (now - start - delay) / (RIPPLE_MS - delay)
                     if 0 <= age <= 1:
-                        radius = 4 + 28 * (1 - (1 - age) ** 2)
-                        p.setPen(QPen(tint(BLUE, int(235 * (1 - age))), 2.3))
+                        radius = 4 + 30 * (1 - (1 - age) ** 2)
+                        p.setPen(QPen(tint(BLUE, int(200 * (1 - age) ** 1.4)), 1.8))
+                        p.setBrush(tint(BLUE, round(42 * (1 - age) ** 2)))
                         p.drawEllipse(self._point(target), radius, radius)
             if self.motion:
                 p.save()
                 p.translate(self._point(self.motion.position(now)))
+                halo = QRadialGradient(QPointF(7, 10), 22)
+                halo.setColorAt(0, tint(BLUE, 175))
+                halo.setColorAt(1, tint(BLUE, 0))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(halo)
+                p.drawEllipse(QPointF(7, 10), 22, 22)
                 p.setPen(
                     QPen(
                         QColor("white"),
-                        1.6,
+                        1.5,
                         Qt.PenStyle.SolidLine,
                         Qt.PenCapStyle.RoundCap,
                         Qt.PenJoinStyle.RoundJoin,
                     )
                 )
-                p.setBrush(QColor("#1289FF"))
-                p.drawPolygon(QPolygonF([QPointF(x, y) for x, y in [(0, 0), (19, 13), (11, 14), (8, 22)]]))
+                p.setBrush(QColor("#090C13"))
+                points = [(0, 0), (17, 12), (10, 13), (14, 20), (10, 22), (6, 15), (1, 20)]
+                p.drawPolygon(QPolygonF([QPointF(x, y) for x, y in points]))
                 p.restore()
-            if now < self.message_until:
-                self._pill(p, self.message, 18)
             if now < self.toast_until:
-                self._pill(p, self.toast, 62 if now < self.message_until else 18, alert=True)
+                self._pill(p, self.toast, 16, alert=True)
+            elif self.ripples and self.ripples[-1][1] <= now:
+                self._pill(p, "点击", 16)
+            elif now < self.message_until:
+                self._pill(p, self.message, 16)
             if self.state == State.HANDOFF_PENDING or self.taking:
                 self._pill(p, "正在交接…", self.height() - 56)
-            elif self.hover and self.state in TAKEOVER_STATES:
-                self._pill(p, "点击画面立即接管控制权", self.height() - 56)
+            elif self._hover_level and self.state in TAKEOVER_STATES:
+                p.setOpacity(1 - (1 - self._hover_level) ** 2)
+                self._pill(p, "点击画面即可接管控制权", self.height() - 52)

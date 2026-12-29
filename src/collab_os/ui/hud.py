@@ -1,27 +1,27 @@
-"""Compact controller, also visible when overlay compositing is unavailable."""
+"""Frameless title drag region and controls, independent of the X11 surface."""
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QButtonGroup,
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QVBoxLayout,
     QWidget,
 )
 
 from collab_os.models import ControlState as State
 
 from .orb_widget import OrbWidget
-from .theme import STATES, TAKEOVER_STATES, TEXT, TOAST_MS
+from .theme import HUD_HEIGHT, STATES, TAKEOVER_STATES, TEXT, TOAST_MS
 
 
 def button(label, style="", tip=""):
     item = QPushButton(label)
     item.setObjectName(style)
-    item.setFixedHeight(32)
+    item.setFixedHeight(28)
     item.setCursor(Qt.CursorShape.PointingHandCursor)
     if tip:
         item.setToolTip(tip)
@@ -29,38 +29,66 @@ def button(label, style="", tip=""):
     return item
 
 
-def tool_button(name, tip):
-    item = button("", "icon", tip)
-    item.setFixedWidth(34)
-    item.setCheckable(True)
-    image = QPixmap(48, 48)
-    image.setDevicePixelRatio(2)
-    image.fill(Qt.GlobalColor.transparent)
-    with QPainter(image) as p:
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(
-            QPen(QColor(TEXT), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-        )
-        if name == "pin":
-            p.translate(12, 12)
-            p.rotate(35)
-            p.drawPolygon(
-                QPolygonF(
-                    [
-                        QPointF(x, y)
-                        for x, y in [(-4, -8), (4, -8), (3, -6), (3, -1), (6, 2), (-6, 2), (-3, -1), (-3, -6)]
-                    ]
-                )
+class _WindowDot(QAbstractButton):
+    def __init__(self, close):
+        super().__init__()
+        self.is_close = close
+        self.setFixedSize(19, 28)
+        self.setToolTip("关闭" if close else "最小化")
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+        self.setAccessibleName(self.toolTip())
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def paintEvent(self, event):
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.translate(self.width() / 2, self.height() / 2)
+            p.setPen(Qt.PenStyle.NoPen)
+            colour = QColor("#FF5F57" if self.is_close else "#FEBC2E")
+            p.setBrush(colour if self.underMouse() else QColor(255, 255, 255, 56))
+            p.drawEllipse(QPointF(), 5.5, 5.5)
+            if self.underMouse():
+                p.setPen(QPen(QColor(32, 15, 6, 180), 1.2))
+                if self.is_close:
+                    p.drawLine(-2, -2, 2, 2)
+                    p.drawLine(-2, 2, 2, -2)
+                else:
+                    p.drawLine(-3, 0, 3, 0)
+
+
+class _Tool(QPushButton):
+    def __init__(self, name, tip):
+        super().__init__()
+        self.name = name
+        self.setObjectName("icon")
+        self.setFixedSize(28, 28)
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(tip)
+        self.setAccessibleName(tip)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.translate(14, 14)
+            colour = QColor(TEXT if self.isChecked() or self.underMouse() else "#B3BBCA")
+            if not self.isEnabled():
+                colour.setAlpha(90)
+            p.setPen(
+                QPen(colour, 1.45, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
             )
-            p.drawLine(0, 2, 0, 9)
-        else:
-            p.drawRoundedRect(QRectF(3, 4, 18, 16), 3, 3)
-            p.drawLine(14, 4, 14, 20)
-            p.drawLine(6, 9, 10, 9)
-            p.drawLine(6, 12, 9, 12)
-    item.setIcon(QIcon(image))
-    item.setIconSize(QSize(21, 21))
-    return item
+            if self.name == "pin":
+                p.rotate(35)
+                points = [(-4, -7), (4, -7), (3, -5), (3, -1), (5, 2), (-5, 2), (-3, -1), (-3, -5)]
+                p.drawPolygon(QPolygonF([QPointF(x, y) for x, y in points]))
+                p.drawLine(0, 2, 0, 8)
+            else:
+                p.drawRoundedRect(QRectF(-7.5, -6.5, 15, 13), 2.5, 2.5)
+                p.drawLine(QPointF(2.5, -6), QPointF(2.5, 6))
+                p.drawLine(-4, -2, -1, -2)
+                p.drawLine(-4, 1, -2, 1)
 
 
 class Segment(QFrame):
@@ -77,13 +105,12 @@ class Segment(QFrame):
         for key, label in choices:
             item = button(label, "segmentOption")
             item.setCheckable(True)
-            item.setFixedHeight(28)
             item.clicked.connect(lambda checked, value=key: self.changed.emit(value))
-            layout.addWidget(item)
+            layout.addWidget(item, 1)
             group.addButton(item)
             self.options[key] = item
         self.select(choices[0][0])
-        self.setFixedHeight(34)
+        self.setFixedHeight(36)
 
     def select(self, key):
         self.options[key].setChecked(True)
@@ -96,57 +123,120 @@ class Segment(QFrame):
 class HudPill(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
-        column = QVBoxLayout(self)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.setSpacing(6)
-        pill = QFrame(objectName="hud")
-        pill.setFixedHeight(58)
-        column.addWidget(pill)
-        row = QHBoxLayout(pill)
-        row.setContentsMargins(7, 5, 12, 5)
-        row.setSpacing(6)
-        self.orb = OrbWidget()
+        self.setFixedHeight(HUD_HEIGHT)
+        self._drag_offset = None
+        row = QHBoxLayout(self)
+        row.setContentsMargins(11, 0, 12, 0)
+        row.setSpacing(0)
+        self.close_dot = _WindowDot(True)
+        self.minimize_dot = _WindowDot(False)
+        self.close_dot.clicked.connect(lambda: self.window().close())
+        self.minimize_dot.clicked.connect(lambda: self.window().showMinimized())
+        row.addWidget(self.close_dot)
+        row.addWidget(self.minimize_dot)
+        row.addSpacing(10)
+        self.readout = QWidget()
+        self.readout.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        policy = self.readout.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.readout.setSizePolicy(policy)
+        details = QHBoxLayout(self.readout)
+        details.setContentsMargins(0, 0, 0, 0)
+        details.setSpacing(8)
+        self.orb = OrbWidget(size=20)
         self.status = QLabel(objectName="heading")
-        self.apps = Segment()
+        self.keycap = QLabel(objectName="keycap")
+        self.keycap.setFixedHeight(21)
+        for widget in (self.orb, self.status, self.keycap):
+            details.addWidget(widget)
+        row.addWidget(self.readout)
+        row.addSpacing(8)
+        row.addStretch()
         self.start = button("启动", "primary")
         self.takeover = button("接管", "primary", "接管工作区")
         self.handback = button("交还", "primary", "交还给智能体")
         self.stop = button("急停", "stop")
-        self.pin = tool_button("pin", "窗口置顶 · 画中画")
-        self.drawer = tool_button("drawer", "OS 透视")
-        row.addWidget(self.orb)
-        row.addWidget(self.status, 1)
-        for item in (self.apps, self.start, self.takeover, self.handback, self.stop):
-            row.addWidget(item)
-        divider = QFrame()
-        divider.setFixedSize(1, 20)
-        divider.setStyleSheet("background: #343943; margin: 0;")
-        row.addSpacing(3)
-        row.addWidget(divider)
-        row.addWidget(self.pin)
-        row.addWidget(self.drawer)
-        self.toast = QLabel(objectName="toast")
-        self.toast.setTextFormat(Qt.TextFormat.PlainText)
-        self.toast.setWordWrap(True)
-        self.toast.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.toast.hide()
-        column.addWidget(self.toast)
+        self.pin = _Tool("pin", "窗口置顶 · 画中画")
+        self.drawer = _Tool("drawer", "OS 透视")
+        actions = QHBoxLayout()
+        actions.setSpacing(6)
+        row.addLayout(actions)
+        self.buttons = (self.start, self.takeover, self.handback, self.stop, self.pin, self.drawer)
+        for item in self.buttons:
+            actions.addWidget(item)
+
+        # Absolute child, above the status only. This works over opaque X11
+        # children too: neither a native tool window nor a layout row is needed.
+        self.notice = QLabel(self, objectName="notice")
+        self.notice.setTextFormat(Qt.TextFormat.PlainText)
+        self.notice.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.notice.hide()
         self._expiry = QTimer(self, singleShot=True)
-        self._expiry.timeout.connect(self.toast.hide)
+        self._expiry.timeout.connect(self.clear_notice)
         self.set_state(State.STOPPED)
 
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            move = getattr(self.window().windowHandle(), "startSystemMove", None)
+            self._drag_offset = None
+            if not move or not move():
+                self._drag_offset = event.globalPosition().toPoint() - self.window().frameGeometry().topLeft()
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.window().move(event.globalPosition().toPoint() - self._drag_offset)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_offset = None
+
+    def resizeEvent(self, event):
+        self._position_notice()
+
+    def _position_notice(self):
+        if self.notice.isHidden():
+            return
+        left = self.readout.x()
+        right = min(item.x() for item in self.buttons if not item.isHidden()) - 8
+        metrics = self.notice.fontMetrics()
+        text = " ".join(self.notice.toolTip().split())
+        width = min(max(1, right - left), metrics.horizontalAdvance(text) + 30)
+        self.notice.setText(metrics.elidedText(text, Qt.TextElideMode.ElideRight, max(0, width - 20)))
+        self.notice.setGeometry(left, (self.height() - 30) // 2, width, 30)
+
     def notify(self, text, duration=TOAST_MS):
-        self.toast.setText(text)
-        self.toast.show()
+        self.readout.hide()
+        self.notice.setToolTip(text)
+        self.notice.show()
+        self.notice.raise_()
+        self._position_notice()
         self._expiry.start(duration)
 
+    def clear_notice(self):
+        self._expiry.stop()
+        self.notice.hide()
+        if self.isEnabled():
+            self.readout.show()
+
     def set_state(
-        self, state, *, starting=False, stopping=False, taking=False, returning=False, can_start=True
+        self,
+        state,
+        *,
+        starting=False,
+        stopping=False,
+        taking=False,
+        returning=False,
+        can_start=True,
+        cleanup_failed=False,
     ):
-        self.orb.set_state(state)
+        self.orb.set_state(State.AGENT_RUNNING if starting else state)
         label = STATES[state].label
         if stopping:
             label = "正在回收工作区…"
+        elif cleanup_failed:
+            label = "工作区清理失败"
         elif starting:
             label = "正在启动工作区…"
         elif taking and state in TAKEOVER_STATES:
@@ -155,12 +245,17 @@ class HudPill(QWidget):
             label = "正在交还控制权…"
         self.status.setText(label)
         stopped = state == State.STOPPED and not starting and not stopping
-        for item in (self.apps, self.start):
-            item.setVisible(stopped)
-            item.setEnabled(can_start)
+        self.start.setVisible(stopped and not cleanup_failed)
+        self.start.setEnabled(can_start)
         self.takeover.setVisible(state in TAKEOVER_STATES and not (taking or starting or stopping))
         self.handback.setVisible(state == State.HUMAN_CONTROL and not stopping)
         self.handback.setEnabled(not returning)
-        self.stop.setVisible(not stopped)
+        self.stop.setVisible(not stopped or cleanup_failed)
+        self.stop.setText("重试清理" if cleanup_failed else "急停")
         self.stop.setEnabled(not stopping)
-        self.stop.setToolTip("Ctrl+Shift+Esc" if state == State.HUMAN_CONTROL else "Esc")
+        shortcut = "Ctrl+Shift+Esc" if state == State.HUMAN_CONTROL else "Esc"
+        self.stop.setToolTip("重试清理" if cleanup_failed else shortcut)
+        self.keycap.setText("Ctrl+Shift+Esc" if state == State.HUMAN_CONTROL else "Esc 急停")
+        self.keycap.setVisible(not stopped and not stopping)
+        self.layout().activate()
+        self._position_notice()

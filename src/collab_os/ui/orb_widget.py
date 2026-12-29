@@ -1,17 +1,26 @@
 """Procedural highlights and rim lighting. Never render the native child into a pixmap."""
 
-from math import cos, sin, tau
+from math import sin, tau
 
 from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter, QPen, QRadialGradient
+from PySide6.QtGui import (
+    QColor,
+    QConicalGradient,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QRadialGradient,
+    QRegion,
+)
 from PySide6.QtWidgets import QWidget
 
 from collab_os.models import ControlState as State
 
-from .theme import FRAME_MS, STATES
+from .theme import FRAME_MS, GUTTER, STATES
 
 
-def tint(colour: str, alpha: int) -> QColor:
+def tint(colour: str | QColor, alpha: int) -> QColor:
     result = QColor(colour)
     result.setAlpha(alpha)
     return result
@@ -24,7 +33,10 @@ class _Animated(QWidget):
         self.clock = QElapsedTimer()
         self.clock.start()
         self.timer = QTimer(self, interval=FRAME_MS)
-        self.timer.timeout.connect(self.update)
+        self.timer.timeout.connect(self._refresh)
+
+    def _refresh(self):
+        self.update()
 
     def set_state(self, state: State) -> None:
         if self.state != state:
@@ -50,65 +62,91 @@ class _Animated(QWidget):
 
 
 class OrbWidget(_Animated):
-    def __init__(self, parent=None, *, size=42):
+    def __init__(self, parent=None, *, size=20):
         super().__init__(parent)
         self.setFixedSize(size, size)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
     def paintEvent(self, event):
         phase = self.phase()
-        colour = STATES[self.state].colour
+        accent = STATES[self.state].colour
+        blue = self.state in (State.IDLE, State.AGENT_RUNNING)
+        core = QColor("#061B57") if blue else QColor(accent).darker(420)
+        cyan = QColor("#65F2FF") if blue else QColor(accent).lighter(150)
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             p.translate(self.width() / 2, self.height() / 2)
             p.scale(self.width() / 100, self.height() / 100)
             p.setPen(Qt.PenStyle.NoPen)
+            glow = QRadialGradient(QPointF(), 50)
+            glow.setColorAt(0.64, tint(accent, int(135 + 35 * sin(phase))))
+            glow.setColorAt(1, tint(accent, 0))
+            p.setBrush(glow)
+            p.drawEllipse(QPointF(), 50, 50)
 
-            def light(x, y, radius, stops):
-                gradient = QRadialGradient(QPointF(x, y), radius)
-                for at, value in stops:
-                    gradient.setColorAt(at, value)
-                p.setBrush(gradient)
-                p.drawEllipse(QPointF(x, y), radius, radius)
-
-            glow = "#AD6373" if self.state == State.STOPPED else colour
-            light(
-                0,
-                0,
-                50,
-                [(0, tint(glow, 180)), (0.5, tint(glow, 85 + int(24 * sin(phase)))), (1, tint(glow, 0))],
-            )
-            r = 26 + sin(phase) * 1.1
-            sphere = QRadialGradient(QPointF(), r, QPointF(-10, -12))
-            for at, value in [
-                (0, "#F8FFFF"),
-                (0.23, QColor(colour).lighter(165)),
-                (0.62, colour),
-                (0.92, QColor(colour).darker(208)),
-                (1, QColor(colour).lighter(136)),
-            ]:
-                sphere.setColorAt(at, value)
-            p.setBrush(sphere)
-            p.drawEllipse(QPointF(), r, r)
+            radius = 40 + 1.3 * sin(phase)
+            lens = QPainterPath()
+            lens.addEllipse(QPointF(), radius, radius)
+            body = QRadialGradient(QPointF(), radius, QPointF(9, -9))
+            body.setColorAt(0, core)
+            body.setColorAt(0.48, QColor("#114BC6") if blue else QColor(accent).darker(170))
+            body.setColorAt(0.84, QColor(accent))
+            body.setColorAt(0.96, cyan)
+            body.setColorAt(1, QColor(accent).darker(135))
+            p.fillPath(lens, body)
+            p.setClipPath(lens)
             p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Screen)
-            light(10 * cos(phase), 9 * sin(phase), 16, [(0, tint("#DFF8FF", 200)), (1, tint(colour, 0))])
-            light(-8 * sin(phase), 15, 13, [(0, tint(colour, 225)), (1, tint(colour, 0))])
-            p.rotate(28 * cos(phase) - 35)
-            p.setPen(QPen(tint("#FFFFFF", 175), 1.3))
-            p.drawArc(QRectF(-23, -23, 46, 46), 45 * 16, 73 * 16)
+            # A rotating band refracted across the lens and counter-rotating rim.
+            p.save()
+            p.rotate(phase * 360 / tau - 32)
+            p.scale(1.22, 0.72)
+            band = QRadialGradient(QPointF(0, -16), 53)
+            band.setColorAt(0.32, tint(accent, 0))
+            band.setColorAt(0.68, tint(cyan, 125))
+            band.setColorAt(0.76, tint("#D4FFFF", 205))
+            band.setColorAt(0.8, tint(cyan, 174))
+            band.setColorAt(1, tint(accent, 0))
+            p.setBrush(band)
+            p.drawEllipse(QPointF(0, -16), 53, 53)
+            p.restore()
+            rim = QConicalGradient(QPointF(), -phase * 360 / tau)
+            for t, alpha in ((0, 0), (0.25, 212), (0.53, 0), (0.8, 154), (1, 0)):
+                rim.setColorAt(t, tint(cyan, alpha))
+            p.setPen(QPen(rim, 5))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(), radius - 3, radius - 3)
+
+            gloss = QLinearGradient(0, -38, 0, -3)
+            gloss.setColorAt(0, tint("#FFFFFF", 207))
+            gloss.setColorAt(0.45, tint("#FFFFFF", 74))
+            gloss.setColorAt(1, tint("#FFFFFF", 0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(gloss)
+            p.rotate(-14)
+            p.drawEllipse(QRectF(-29, -37, 58, 34))
 
 
 class GlowFrame(_Animated):
-    """Draw only in the gutter outside the native surface."""
+    """Overlapping translucent strokes stay in the gutter outside the native surface."""
+
+    def _refresh(self):
+        # A breathing rim should never invalidate a desktop-sized rectangle.
+        inner = self.rect().adjusted(GUTTER, GUTTER, -GUTTER, -GUTTER)
+        self.update(QRegion(self.rect()).subtracted(QRegion(inner)))
 
     def paintEvent(self, event):
-        colour = STATES[self.state].colour
-        strength = {State.STOPPED: 0.17, State.IDLE: 0.55}.get(self.state, 0.94)
-        if STATES[self.state].period_ms:
-            strength *= 0.8 + 0.2 * sin(self.phase())
+        inner = QRectF(self.rect()).adjusted(GUTTER, GUTTER, -GUTTER, -GUTTER)
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            for i, alpha in enumerate((232, 89, 48, 29, 16, 8)):
-                d = 5.5 - i
-                p.setPen(QPen(tint(colour, int(strength * alpha)), 1.2))
-                p.drawRoundedRect(QRectF(self.rect()).adjusted(d, d, -d, -d), 10 + i, 10 + i)
+            if self.state == State.STOPPED:
+                p.setPen(QPen(QColor(255, 255, 255, 26), 1))
+                p.drawRoundedRect(inner.adjusted(-0.5, -0.5, 0.5, 0.5), 12, 12)
+                return
+            appearance = STATES[self.state]
+            amount = {State.IDLE: 0.46, State.HUMAN_CONTROL: 0.64}.get(self.state, 0.88)
+            if appearance.period_ms:
+                amount *= 0.78 + 0.22 * sin(self.phase())
+            for spread, alpha in ((8, 7), (6.5, 11), (5, 17), (3.5, 27), (2.2, 44), (1.1, 95)):
+                d = spread / 2
+                p.setPen(QPen(tint(appearance.colour, round(alpha * amount)), spread))
+                p.drawRoundedRect(inner.adjusted(-d, -d, d, d), 9 + d, 9 + d)

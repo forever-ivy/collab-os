@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEvent, Qt, QTimer
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import QEvent, QRectF, Qt, QTimer
+from PySide6.QtGui import (
+    QColor,
+    QGuiApplication,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
     QMainWindow,
+    QMessageBox,
     QVBoxLayout,
     QWidget,
 )
@@ -18,18 +27,57 @@ from PySide6.QtWidgets import (
 from collab_os.models import ControlState as State
 from collab_os.models import WorkspaceConfig
 
-from .controller import UiController, UiEventBatchLike
+from .controller import MAX_CLEANUP_RETRIES, UiController, UiEventBatchLike
 from .hud import HudPill
 from .inspector_drawer import BLOCKED, InspectorDrawer
 from .orb_widget import GlowFrame
 from .overlay import ViewportOverlayWindow
-from .theme import GUTTER, STYLE, TAKEOVER_STATES, guard_message
+from .theme import CANVAS, GUTTER, SHADOW, STYLE, TAKEOVER_STATES, guard_message
 from .viewport import NativeViewport, ViewportTransform
 from .x11_host import HostError, X11Host
 
 if TYPE_CHECKING:
     from collab_os.arbiter import ControlArbiter
     from collab_os.workspace import WorkspaceManager
+
+
+class _GlassShell(QWidget):
+    def __init__(self, glass):
+        super().__init__()
+        self.glass = glass
+
+    def paintEvent(self, event):
+        with QPainter(self) as p:
+            if not self.glass:
+                # Also cover the former shadow ring if the compositor exits.
+                # Changing the native visual here would destroy the parent XID.
+                p.fillRect(self.rect(), QColor(CANVAS))
+                return
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            rect = QRectF(self.rect()).adjusted(SHADOW, SHADOW, -SHADOW, -SHADOW)
+            if not rect.adjusted(20, 20, -20, -20).contains(QRectF(event.rect())):
+                # Exclude the face: stacking shadow layers underneath the glass
+                # would darken the tint and make it almost opaque.
+                p.save()
+                ring = QPainterPath()
+                ring.addRect(QRectF(self.rect()))
+                ring.addRoundedRect(rect, 20, 20)
+                p.setClipPath(ring)
+                p.setPen(Qt.PenStyle.NoPen)
+                for spread in range(SHADOW, 0, -1):
+                    p.setBrush(QColor(0, 0, 0, round(22 * (1 - spread / (SHADOW + 1)) ** 2)))
+                    bounds = rect.adjusted(-spread, -spread, spread, spread)
+                    p.drawRoundedRect(bounds, 20 + spread, 20 + spread)
+                p.restore()
+            edge = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+            edge.setColorAt(0, QColor(255, 255, 255, 46))
+            edge.setColorAt(1, QColor(255, 255, 255, 10))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(16, 18, 24, 242))
+            p.drawRoundedRect(rect, 20, 20)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(edge, 1))
+            p.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 20, 20)
 
 
 class CodexWindow(QMainWindow):
@@ -49,22 +97,32 @@ class CodexWindow(QMainWindow):
         self.closing = self.released = False
         self._preparing = False
         self._top_xid = None
+        self._grab_requested = False
+        self._quitting = False
+        self._cleanup_warning = None
         self._snapshot = arbiter.snapshot()
         self._focus_tries = 0
         self._collapsed_width = None
         self.setWindowTitle("Collab OS · 协作工作区")
+        self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
+        self.setWindowFlag(Qt.WindowType.NoDropShadowWindowHint)
         if always_on_top:
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
         self.setStyleSheet(STYLE)
         self.host = X11Host(self)
+        composite = overlay_enabled and self.host.supports_overlay()
+        glass = composite and QGuiApplication.platformName() == "xcb"
+        shadow = SHADOW if glass else 0
+        if glass:
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.controller = UiController(
             config=config, workspace_manager=workspace_manager, arbiter=arbiter, parent=self
         )
-        shell = QWidget(objectName="shell")
+        shell = _GlassShell(glass)
         self.setCentralWidget(shell)
         column = QVBoxLayout(shell)
-        column.setContentsMargins(GUTTER, GUTTER, GUTTER, GUTTER)
-        column.setSpacing(GUTTER)
+        column.setContentsMargins(shadow, shadow, shadow, shadow)
+        column.setSpacing(0)
         self.hud = HudPill()
         column.addWidget(self.hud)
         body = QHBoxLayout()
@@ -72,7 +130,7 @@ class CodexWindow(QMainWindow):
         column.addLayout(body, 1)
         self.frame = GlowFrame()
         inside = QVBoxLayout(self.frame)
-        inside.setContentsMargins(7, 7, 7, 7)
+        inside.setContentsMargins(GUTTER, GUTTER, GUTTER, GUTTER)
         self.viewport = NativeViewport(self.host)
         inside.addWidget(self.viewport)
         body.addWidget(self.frame, 1)
@@ -85,13 +143,14 @@ class CodexWindow(QMainWindow):
         self._focus_timer.timeout.connect(self._try_human)
         self._monitor = QTimer(self, interval=1500)
         self._monitor.timeout.connect(self._check_overlay)
-        if overlay_enabled and self.host.supports_overlay():
+        if composite:
             try:
                 self.overlay = ViewportOverlayWindow(self)
                 self.overlay.takeoverRequested.connect(self._takeover)
                 self._monitor.start()
             except Exception as exc:  # noqa: BLE001 - optional native effect must fail independently
                 self.overlay = None
+                shell.glass = False
                 self.hud.notify(f"已关闭透明动画 · {exc}", 5000)
         self._shutdown_event = shutdown_event
         self._signals = QTimer(self, interval=100)
@@ -103,11 +162,9 @@ class CodexWindow(QMainWindow):
         self.hud.pin.toggled.connect(self._pin)
         self.hud.drawer.toggled.connect(self._inspect)
         self.drawer.widthChanged.connect(self._drawer_width)
-        self.hud.apps.changed.connect(self.viewport.apps.select)
-        self.viewport.apps.changed.connect(self.hud.apps.select)
-        for item in (self.hud, self.viewport):
-            item.apps.select(config.app_preset)
-            item.start.clicked.connect(self._start)
+        self.viewport.apps.select(config.app_preset)
+        self.hud.start.clicked.connect(self._start)
+        self.viewport.start.clicked.connect(self._start)
         self.hud.takeover.clicked.connect(lambda: self._takeover("ui_button"))
         self.hud.handback.clicked.connect(self._handback)
         self.hud.stop.clicked.connect(lambda: self._stop("ui_stop"))
@@ -120,14 +177,15 @@ class CodexWindow(QMainWindow):
         self.controller.eventsReceived.connect(self._events)
         self.controller.processesChanged.connect(self.drawer.set_processes)
         self.controller.operationFailed.connect(self._error)
-        self.controller.shutdownReady.connect(self._release)
+        self.controller.shutdownReady.connect(self._shutdown_ready)
         QApplication.instance().installEventFilter(self)
         QApplication.instance().aboutToQuit.connect(self._before_quit)
         area = self.screen().availableGeometry()
         width, height = ViewportTransform.from_dpr(
             config.screen_width, config.screen_height, self.devicePixelRatioF()
-        ).logical_size
-        self.resize(min(area.width(), max(620, width + 34)), min(area.height() - 40, max(470, height + 102)))
+        ).window_size(glass=glass)
+        self.setMinimumWidth(512 + 2 * shadow)
+        self.resize(min(area.width(), width), min(area.height(), height))
         self.controller.publish(force=True)
         if not self.host.available:
             self.viewport.caption.setText("请在 Xorg 下启动，或使用 --ui tk")
@@ -148,31 +206,47 @@ class CodexWindow(QMainWindow):
         self.overlay.shutdown()
         self.overlay.deleteLater()
         self.overlay = None
+        self.centralWidget().glass = False
+        self.centralWidget().update()
         self.hud.notify("透明动画不可用，原生输入保护仍在运行")
 
     def _error(self, name, text):
-        if not self.closing:
-            self.hud.notify(text, 5500)
+        if self.closing and name != "stop":
+            return
+        if name == "start":
+            self.viewport.show_error(text)
+            return
+        if name == "handback" and self.controller.arbiter.snapshot()["state"] == State.HUMAN_CONTROL:
+            # publish() will retry focus with the latest generation and
+            # the physical button-release barrier still in effect.
+            self._focus_tries = 0
+            self._focus_timer.stop()
+            detail = f" · {text}" if text and text != "交还失败" else ""
+            text = f"交还失败，仍由你控制{detail}"
+        self.hud.notify(text, 5500)
 
     def _start(self):
         c = self.controller
         if self.closing or self._preparing or not c.can_start(c.arbiter.snapshot()):
             return
         self._preparing = True
+        self.hud.clear_notice()
         try:
             xid = self.viewport.prepare_host(self.config.screen_width, self.config.screen_height)
             if self.closing:
                 return
-            c.start(preset=self.hud.apps.selected, parent_xid=xid)
+            c.start(preset=self.viewport.apps.selected, parent_xid=xid)
         except (RuntimeError, ValueError) as exc:
             self.viewport.release_host()
-            self.hud.notify(str(exc), 6000)
+            self._error("start", str(exc))
         finally:
             self._preparing = False
 
     def _bind(self, handle):
         try:
             self.viewport.bind_workspace(handle)
+            if warning := getattr(handle, "ime_warning", ""):
+                self.hud.notify(warning, 6000)
             if self.overlay:
                 rect = self.viewport.global_content_rect()
                 if not rect.isEmpty():
@@ -193,11 +267,14 @@ class CodexWindow(QMainWindow):
             self.viewport.focus_controller()
 
     def _handback(self):
+        self.hud.clear_notice()
         self._block()
-        self.controller.handback()
+        if not self.viewport.invalid:
+            self.controller.handback()
 
     def _stop(self, reason):
         if not self.closing:
+            self.hud.clear_notice()
             self._block()
             self.controller.emergency_stop(reason)
 
@@ -248,6 +325,7 @@ class CodexWindow(QMainWindow):
         c, view = self.controller, self.viewport
         state = State(snapshot["state"])
         self._snapshot = snapshot
+        self._sync_grab()
         ready = c.can_start(snapshot) and self.host.available
         self.drawer.set_snapshot(snapshot)
         self.hud.set_state(
@@ -257,6 +335,7 @@ class CodexWindow(QMainWindow):
             taking=c.takeover_requested,
             returning=c.returning,
             can_start=ready,
+            cleanup_failed=bool(c.cleanup_error) and not c.stopping,
         )
         view.start.setEnabled(ready)
         view.apps.setEnabled(ready)
@@ -282,7 +361,9 @@ class CodexWindow(QMainWindow):
             and not self._preparing
             and not c.starting
             and not c.stopping
+            and not c.cleanup_error
             and c.wm.handle is None
+            and not getattr(c.wm, "last_residual_pids", [])
         ):
             view.release_host()
         self._schedule()
@@ -313,7 +394,11 @@ class CodexWindow(QMainWindow):
     def _drawer_width(self, width):
         if self._collapsed_width and not (self.isMaximized() or self.isFullScreen()):
             available = self.screen().availableGeometry()
-            target = min(available.width(), self._collapsed_width + width)
+            # A window may already be wider than the current screen (for
+            # example, after moving it to a higher-DPR monitor). Never shrink
+            # the original frame to meet a smaller expansion budget.
+            room = max(0, available.width() - self._collapsed_width)
+            target = self._collapsed_width + min(width, room)
             self.resize(target, self.height())
             if self.frameGeometry().right() > available.right():
                 self.move(
@@ -329,13 +414,22 @@ class CodexWindow(QMainWindow):
         if not self.closing and not self._layout_timer.isActive():
             self._layout_timer.start(0)
 
+    def _sync_grab(self):
+        enabled = self.controller.starting or self._snapshot["state"] != State.STOPPED
+        if self._top_xid is None or enabled == self._grab_requested:
+            return
+        self._grab_requested = enabled
+        if not self.host.set_escape_grab_enabled(enabled):
+            self.hud.notify("Ctrl+Shift+Esc 不可用，请使用急停按钮", 6000)
+
     def _sync_geometry(self):
         if self.closing or not self.isVisible() or self.isMinimized():
             return
         if self.host.available and self._top_xid != int(self.winId()):
             self._top_xid = int(self.winId())
-            if not self.host.register_window(self._top_xid):
-                self.hud.notify("Ctrl+Shift+Esc 不可用，请使用急停按钮", 6000)
+            self.host.register_toplevel(self._top_xid)
+            self._grab_requested = False
+            self._sync_grab()
             if self.hud.pin.isChecked():
                 self._pin(True)
         view = self.viewport
@@ -428,19 +522,42 @@ class CodexWindow(QMainWindow):
         self._monitor.stop()
         self.drawer.animation.stop()
         self._block()
+        self.host.set_escape_grab_enabled(False)
         if self.overlay:
             self.overlay.shutdown()
         self.centralWidget().setEnabled(False)
-        for widget in (self.frame, self.hud.orb, self.viewport.orb):
+        for widget in (self.frame, self.hud.orb, self.viewport.orb, self.viewport.loading_orb):
             widget.timer.stop()
         self.controller.shutdown()
 
     def _before_quit(self):
+        self._quitting = True
         if not self.closing:
             self.close()
         self.controller.finish_before_quit()
+        if not self.released:
+            self._release()
+
+    def _shutdown_ready(self):
+        error = self.controller.cleanup_error
+        if error:
+            message = f"{error}。已重试 {MAX_CLEANUP_RETRIES} 次，仍无法确认所有进程已退出。请检查残留进程。"
+            print(f"[collab-os] {message}", file=sys.stderr, flush=True)
+            if not self._quitting:
+                # Keep the shield and the native parent alive until acknowledged.
+                self._cleanup_warning = QMessageBox(
+                    QMessageBox.Icon.Warning, "工作区清理失败", message, QMessageBox.StandardButton.Ok, self
+                )
+                self._cleanup_warning.setTextFormat(Qt.TextFormat.PlainText)
+                self._cleanup_warning.button(QMessageBox.StandardButton.Ok).setText("知道了")
+                self._cleanup_warning.finished.connect(self._release)
+                self._cleanup_warning.open()
+                return
+        self._release()
 
     def _release(self):
+        if self.released:
+            return
         self.closing = True
         app = QApplication.instance()
         app.removeEventFilter(self)
