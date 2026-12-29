@@ -7,6 +7,8 @@ import threading
 import time
 import uuid
 from collections import deque
+from dataclasses import dataclass
+from itertools import islice
 from typing import Any, Callable
 
 from .executor import DesktopExecutor, DisplayUnavailableError
@@ -16,9 +18,20 @@ from .models import (
     EventRecord,
     Observation,
     ToolResponse,
+    UiEvent,
+    UiEventBatch,
     normalize_key,
     validate_short_text,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _StopContext:
+    workspace_id: str
+    generation: int
+    reason: str
+    executor: DesktopExecutor | None
+    cleanup: Callable[[str], dict[str, Any] | None] | None
 
 
 class ControlArbiter:
@@ -57,9 +70,15 @@ class ControlArbiter:
         self._last_capture_size: tuple[int, int] | None = None
         self._executor: DesktopExecutor | None = None
 
-        # 记录历史签发过的 view_id → (workspace_id, generation)，用于精准区分 STALE_GENERATION 与 STALE_VIEW
-        self._view_history: dict[str, tuple[str, int]] = {}
+        # 保留原始截图尺寸，迟到请求也能关联到签发时的画面。
+        self._view_history: dict[str, tuple[str, int, int, int]] = {}
         self._view_history_order: deque[str] = deque(maxlen=200)
+
+        # 每个订阅者记录下一条待取的序号，重启工作区不重置序号。
+        self._ui_seq = 0
+        self._ui_events: deque[UiEvent] = deque(maxlen=1024)
+        self._ui_subscribers: dict[int, int] = {}
+        self._next_subscription_id = 1
 
         # 事件日志独立锁（日志写盘绝不在仲裁器锁内执行）
         self._log_lock = threading.Lock()
@@ -76,7 +95,61 @@ class ControlArbiter:
         self,
         cb: Callable[[str], dict[str, Any] | None] | None,
     ) -> None:
-        self._on_emergency_stop = cb
+        with self._cond:
+            self._on_emergency_stop = cb
+
+    def subscribe_events(self, *, replay: int = 0) -> int:
+        """从当前时刻订阅，可选回放缓冲区内最近的若干条事件。"""
+        with self._cond:
+            subscription_id = self._next_subscription_id
+            self._next_subscription_id += 1
+            count = min(len(self._ui_events), max(0, replay))
+            self._ui_subscribers[subscription_id] = self._ui_seq + 1 - count
+            return subscription_id
+
+    def drain_events(self, subscription_id: int, *, limit: int = 128) -> UiEventBatch:
+        """单独推进此订阅的游标，只报告上次读取以来因覆盖而丢失的事件。"""
+        with self._cond:
+            cursor = self._ui_subscribers.get(subscription_id)
+            if cursor is None or cursor > self._ui_seq or limit <= 0:
+                return UiEventBatch(())
+            oldest = self._ui_events[0].seq
+            start = max(oldest, cursor)
+            end = min(self._ui_seq + 1, start + limit)
+            events = tuple(islice(self._ui_events, start - oldest, end - oldest))
+            self._ui_subscribers[subscription_id] = end
+            return UiEventBatch(events, dropped=start - cursor)
+
+    def unsubscribe_events(self, subscription_id: int) -> None:
+        with self._cond:
+            self._ui_subscribers.pop(subscription_id, None)
+
+    def _publish_locked(
+        self,
+        event: str,
+        action: str,
+        phase: str,
+        code: ErrorCode = ErrorCode.OK,
+        *,
+        workspace_id: str | None = None,
+        **fields: Any,
+    ) -> None:
+        """随账本原子发布，不调用订阅者，也不等待审计锁。"""
+        self._ui_seq += 1
+        self._ui_events.append(
+            UiEvent(
+                seq=self._ui_seq,
+                monotonic_ts=time.monotonic(),
+                workspace_id=self._workspace_id if workspace_id is None else workspace_id,
+                generation=self._generation,
+                state=self._state.value,
+                event=event,
+                code=code.value,
+                action=action,
+                phase=phase,
+                **fields,
+            )
+        )
 
     def _emit_event(
         self,
@@ -165,6 +238,7 @@ class ControlArbiter:
             self._last_capture_size = None
             self._state = ControlState.IDLE
             gen = self._generation
+            self._publish_locked("workspace_attached", "workspace", "ready")
             self._cond.notify_all()
 
         self._emit_event(
@@ -187,136 +261,131 @@ class ControlArbiter:
     def observe(self, reason: str = "") -> tuple[ToolResponse, Observation | None]:
         """在锁外截取任务窗口，提交前复核工作区与代次未变化，签发一次性 view_id。"""
         with self._cond:
-            ws_id = self._workspace_id
-            gen = self._generation
+            snap_ws_id = self._workspace_id
+            snap_gen = self._generation
             state = self._state
             executor = self._executor
 
+            rejection = None
             if state == ControlState.STOPPED or executor is None:
-                self._last_reject_reason = ErrorCode.STOPPED.value
-                resp = ToolResponse(
-                    ok=False,
-                    code=ErrorCode.STOPPED,
-                    state=state,
-                    generation=gen,
-                    message="工作区已停止，请重新启动工作区",
-                )
-                self._emit_event(
-                    event="observe_rejected",
-                    code=ErrorCode.STOPPED,
-                    state=state,
-                    generation=gen,
-                    workspace_id=ws_id,
-                    detail=reason,
-                )
-                return resp, None
+                rejection = ErrorCode.STOPPED, "工作区已停止，请重新启动工作区"
+            elif state in (ControlState.HANDOFF_PENDING, ControlState.HUMAN_CONTROL):
+                rejection = ErrorCode.HUMAN_IN_CONTROL, "当前处于人工接管状态，已拒绝 Agent 观察"
+            elif state not in (ControlState.IDLE, ControlState.AGENT_RUNNING):
+                rejection = ErrorCode.INVALID_STATE, f"当前状态 {state.value} 不允许 observe"
 
-            if state in (ControlState.HANDOFF_PENDING, ControlState.HUMAN_CONTROL):
-                self._last_reject_reason = ErrorCode.HUMAN_IN_CONTROL.value
-                resp = ToolResponse(
-                    ok=False,
-                    code=ErrorCode.HUMAN_IN_CONTROL,
-                    state=state,
-                    generation=gen,
-                    message="当前处于人工接管状态，已拒绝 Agent 观察",
-                )
-                self._emit_event(
-                    event="observe_rejected",
-                    code=ErrorCode.HUMAN_IN_CONTROL,
-                    state=state,
-                    generation=gen,
-                    workspace_id=ws_id,
-                    detail=reason,
-                )
-                return resp, None
+            if rejection is not None:
+                code, message = rejection
+                self._last_reject_reason = code.value
+                self._publish_locked("observe_rejected", "observe", "rejected", code, message=message)
 
-            if state not in (ControlState.IDLE, ControlState.AGENT_RUNNING):
-                resp = ToolResponse(
-                    ok=False,
-                    code=ErrorCode.INVALID_STATE,
-                    state=state,
-                    generation=gen,
-                    message=f"当前状态 {state.value} 不允许 observe",
-                )
-                return resp, None
-
-            snap_ws_id = ws_id
-            snap_gen = gen
+        if rejection is not None:
+            self._emit_event(
+                event="observe_rejected",
+                code=code,
+                state=state,
+                generation=snap_gen,
+                workspace_id=snap_ws_id,
+                detail=reason,
+            )
+            return ToolResponse(False, code, state, snap_gen, message), None
 
         # 锁外截屏（绝不持锁做 X11 I/O）
+        assert executor is not None
         try:
             png_bytes, width, height = executor.capture()
-        except DisplayUnavailableError as exc:
+        except (RuntimeError, OSError, ValueError) as exc:
+            code = (
+                ErrorCode.DISPLAY_UNAVAILABLE
+                if isinstance(exc, DisplayUnavailableError)
+                else ErrorCode.INTERNAL_ERROR
+            )
             with self._cond:
                 cur_state = self._state
                 cur_gen = self._generation
-                self._last_reject_reason = ErrorCode.DISPLAY_UNAVAILABLE.value
+                if self._workspace_id == snap_ws_id and cur_gen == snap_gen:
+                    self._last_reject_reason = code.value
+                self._publish_locked(
+                    "observe_failed",
+                    "observe",
+                    "failed",
+                    code,
+                    workspace_id=snap_ws_id,
+                    action_generation=snap_gen,
+                    message="工作区截屏失败",
+                )
             self._emit_event(
                 event="observe_failed",
-                code=ErrorCode.DISPLAY_UNAVAILABLE,
+                code=code,
                 state=cur_state,
                 generation=cur_gen,
                 workspace_id=snap_ws_id,
                 detail=str(exc),
             )
-            return (
-                ToolResponse(
-                    ok=False,
-                    code=ErrorCode.DISPLAY_UNAVAILABLE,
-                    state=cur_state,
-                    generation=cur_gen,
-                    message=str(exc),
-                ),
-                None,
-            )
+            return ToolResponse(False, code, cur_state, cur_gen, str(exc)), None
 
-        # 二次拿锁校验：截屏期间如果发生接管、急停或换工作区，必须丢弃脏截图！
+        # 截屏期间如果发生接管、急停或换工作区，丢弃过时截图。
         with self._cond:
-            if (
-                self._state == ControlState.STOPPED
-                or self._workspace_id != snap_ws_id
+            discarded = (
+                self._workspace_id != snap_ws_id
                 or self._generation != snap_gen
                 or self._state not in (ControlState.IDLE, ControlState.AGENT_RUNNING)
-            ):
-                rej_code = (
+            )
+            if discarded:
+                code = (
                     ErrorCode.STOPPED
                     if self._state == ControlState.STOPPED
                     else ErrorCode.HUMAN_IN_CONTROL
                     if self._state in (ControlState.HANDOFF_PENDING, ControlState.HUMAN_CONTROL)
                     else ErrorCode.STALE_GENERATION
                 )
-                self._last_reject_reason = rej_code.value
-                cur_state = self._state
-                cur_gen = self._generation
+                if self._workspace_id == snap_ws_id:
+                    self._last_reject_reason = code.value
                 cur_ws = self._workspace_id
-                resp = ToolResponse(
-                    ok=False,
-                    code=rej_code,
-                    state=cur_state,
-                    generation=cur_gen,
-                    message="截屏期间控制权或工作区状态已变更，已丢弃过时截图",
+                message = "截屏期间控制权或工作区状态已变更，已丢弃过时截图"
+                self._publish_locked(
+                    "observe_discarded",
+                    "observe",
+                    "discarded",
+                    code,
+                    workspace_id=snap_ws_id,
+                    action_generation=snap_gen,
+                    width=width,
+                    height=height,
+                    message=message,
                 )
-                self._emit_event(
-                    event="observe_discarded",
-                    code=rej_code,
-                    state=cur_state,
-                    generation=cur_gen,
-                    workspace_id=cur_ws,
-                    detail=f"snap_gen={snap_gen}",
-                )
-                return resp, None
-
-            view_id = f"v-{uuid.uuid4().hex[:8]}"
-            self._latest_view_id = view_id
-            self._view_consumed = False
-            self._must_observe = False
-            self._last_capture_size = (width, height)
-            if self._state == ControlState.IDLE:
+            else:
+                view_id = f"v-{uuid.uuid4().hex[:8]}"
+                self._latest_view_id = view_id
+                self._view_consumed = False
+                self._must_observe = False
+                self._last_capture_size = (width, height)
                 self._state = ControlState.AGENT_RUNNING
-            self._record_view_history_locked(view_id, snap_ws_id, self._generation)
+                self._record_view_history_locked(view_id, snap_ws_id, snap_gen, width, height)
+                self._publish_locked(
+                    "observe_ok",
+                    "observe",
+                    "done",
+                    view_id=view_id,
+                    width=width,
+                    height=height,
+                    action_generation=snap_gen,
+                    reason=reason,
+                )
+                self._cond.notify_all()
             final_state = self._state
             final_gen = self._generation
-            self._cond.notify_all()
+
+        if discarded:
+            self._emit_event(
+                event="observe_discarded",
+                code=code,
+                state=final_state,
+                generation=final_gen,
+                workspace_id=cur_ws,
+                detail=f"snap_gen={snap_gen}",
+            )
+            return ToolResponse(False, code, final_state, final_gen, message), None
 
         obs = Observation(
             workspace_id=snap_ws_id,
@@ -353,12 +422,14 @@ class ControlArbiter:
             obs,
         )
 
-    def _record_view_history_locked(self, view_id: str, workspace_id: str, generation: int) -> None:
+    def _record_view_history_locked(
+        self, view_id: str, workspace_id: str, generation: int, width: int, height: int
+    ) -> None:
         if len(self._view_history_order) == self._view_history_order.maxlen:
             evicted = self._view_history_order.popleft()
             self._view_history.pop(evicted, None)
         self._view_history_order.append(view_id)
-        self._view_history[view_id] = (workspace_id, generation)
+        self._view_history[view_id] = (workspace_id, generation, width, height)
 
     def click(
         self,
@@ -369,7 +440,9 @@ class ControlArbiter:
         generation: int | None = None,
     ) -> ToolResponse:
         if not isinstance(x, int) or not isinstance(y, int) or isinstance(x, bool) or isinstance(y, bool):
-            return self._reject_input("click", view_id, ErrorCode.INVALID_INPUT, "x 与 y 必须为整数像素坐标")
+            return self._reject_input(
+                "click", view_id, generation, ErrorCode.INVALID_INPUT, "x 与 y 必须为整数像素坐标"
+            )
         with self._cond:
             cap_size = self._last_capture_size
         if cap_size is not None:
@@ -378,11 +451,12 @@ class ControlArbiter:
                 return self._reject_input(
                     "click",
                     view_id,
+                    generation,
                     ErrorCode.INVALID_INPUT,
                     f"坐标 ({x}, {y}) 超出当前截图边界 {w}x{h}",
                 )
         elif x < 0 or y < 0:
-            return self._reject_input("click", view_id, ErrorCode.INVALID_INPUT, "坐标不能为负数")
+            return self._reject_input("click", view_id, generation, ErrorCode.INVALID_INPUT, "坐标不能为负数")
 
         return self._authorize_and_run(
             op_name="click",
@@ -402,7 +476,7 @@ class ControlArbiter:
     ) -> ToolResponse:
         err_code, err_msg = validate_short_text(text, max_len=self._max_text_len)
         if err_code is not None:
-            return self._reject_input("type_text", view_id, err_code, err_msg)
+            return self._reject_input("type_text", view_id, generation, err_code, err_msg)
         return self._authorize_and_run(
             op_name="type_text",
             view_id=view_id,
@@ -425,8 +499,10 @@ class ControlArbiter:
             return self._reject_input(
                 "press",
                 view_id,
+                generation,
                 ErrorCode.INVALID_INPUT,
                 f"按键 {key!r} 不在安全单键白名单内（禁止组合键与危险快捷键）",
+                ui_message="按键不在安全单键白名单内",
             )
         keysym_name, _ = mapped
         return self._authorize_and_run(
@@ -438,22 +514,56 @@ class ControlArbiter:
             result_data={"key": keysym_name},
         )
 
-    def _reject_input(self, op_name: str, view_id: str, code: ErrorCode, msg: str) -> ToolResponse:
+    def _reject_write_locked(
+        self,
+        op_name: str,
+        view_id: str,
+        generation: int | None,
+        code: ErrorCode,
+        msg: str,
+        *,
+        ui_message: str | None = None,
+    ) -> ToolResponse:
+        self._last_reject_reason = code.value
+        view = self._view_history.get(view_id)
+        self._publish_locked(
+            f"{op_name}_rejected",
+            op_name,
+            "rejected",
+            code,
+            view_id=view_id,
+            request_generation=generation,
+            width=view[2] if view else None,
+            height=view[3] if view else None,
+            message=ui_message or msg,
+        )
+        return ToolResponse(False, code, self._state, self._generation, msg)
+
+    def _reject_input(
+        self,
+        op_name: str,
+        view_id: str,
+        generation: int | None,
+        code: ErrorCode,
+        msg: str,
+        *,
+        ui_message: str | None = None,
+    ) -> ToolResponse:
+        if not isinstance(view_id, str):
+            view_id = ""
         with self._cond:
-            state = self._state
-            gen = self._generation
             ws_id = self._workspace_id
-            self._last_reject_reason = code.value
+            resp = self._reject_write_locked(op_name, view_id, generation, code, msg, ui_message=ui_message)
         self._emit_event(
             event=f"{op_name}_rejected",
             code=code,
-            state=state,
-            generation=gen,
+            state=resp.state,
+            generation=resp.generation,
             workspace_id=ws_id,
-            view_id=view_id if isinstance(view_id, str) else "",
+            view_id=view_id,
             detail=msg,
         )
-        return ToolResponse(ok=False, code=code, state=state, generation=gen, message=msg)
+        return resp
 
     def _authorize_and_run(
         self,
@@ -468,7 +578,7 @@ class ControlArbiter:
     ) -> ToolResponse:
         """两段锁写动作执行：Phase 1 锁内查账+消费编号+占在途槽 → 锁外执行+释键 → Phase 2 锁内清槽+广播。"""
         if not isinstance(view_id, str) or not view_id.strip():
-            return self._reject_input(op_name, "", ErrorCode.INVALID_INPUT, "必须提供有效的 view_id")
+            return self._reject_input(op_name, "", generation, ErrorCode.INVALID_INPUT, "必须提供有效的 view_id")
 
         with self._cond:
             ws_id = self._workspace_id
@@ -495,7 +605,9 @@ class ControlArbiter:
                 hist = self._view_history.get(view_id)
                 if hist is not None and (hist[0] != ws_id or hist[1] != cur_gen):
                     reject_code = ErrorCode.STALE_GENERATION
-                    reject_msg = f"view_id={view_id} 属于旧工作区或旧代次 {hist[1]}（当前 {cur_gen}），已拦截迟到动作"
+                    reject_msg = (
+                        f"view_id={view_id} 属于旧工作区或旧代次 {hist[1]}（当前 {cur_gen}），已拦截迟到动作"
+                    )
                 elif self._must_observe and view_id != self._latest_view_id:
                     reject_code = ErrorCode.MUST_OBSERVE if hist is None else ErrorCode.STALE_VIEW
                     reject_msg = "控制权交接或上一步动作后必须先重新 observe"
@@ -510,44 +622,56 @@ class ControlArbiter:
                     reject_msg = f"已有在途动作 {self._inflight_op_id} 正在执行，拒绝并发积压"
 
             if reject_code is not None:
-                self._last_reject_reason = reject_code.value
-                self._emit_event(
-                    event=f"{op_name}_rejected",
-                    code=reject_code,
-                    state=cur_state,
-                    generation=cur_gen,
-                    workspace_id=ws_id,
-                    view_id=view_id,
-                    detail=f"{detail} | {reject_msg}",
-                )
-                return ToolResponse(
-                    ok=False,
-                    code=reject_code,
-                    state=cur_state,
-                    generation=cur_gen,
-                    message=reject_msg,
-                )
+                resp = self._reject_write_locked(op_name, view_id, generation, reject_code, reject_msg)
+            else:
+                # 消费、占槽及授权事件必须与接管和急停串行。
+                op_id = f"{op_name}-{uuid.uuid4().hex[:6]}"
+                self._view_consumed = True
+                self._inflight_op_id = op_id
+                op_gen = cur_gen
+                op_ws = ws_id
+                assert self._last_capture_size is not None
+                width, height = self._last_capture_size
+                op_fields = {
+                    "workspace_id": op_ws,
+                    "op_id": op_id,
+                    "view_id": view_id,
+                    "request_generation": generation,
+                    "action_generation": op_gen,
+                    "width": width,
+                    "height": height,
+                    "x": result_data.get("x"),
+                    "y": result_data.get("y"),
+                    "key": result_data.get("key", ""),
+                    "text_length": result_data.get("length"),
+                }
+                self._publish_locked(f"{op_name}_authorized", op_name, "authorized", **op_fields)
 
-            # 原子消费一次性 view_id 并占住唯一在途动作槽位
-            op_id = f"{op_name}-{uuid.uuid4().hex[:6]}"
-            self._view_consumed = True
-            self._inflight_op_id = op_id
-            op_gen = cur_gen
-            op_ws = ws_id
+        if reject_code is not None:
+            self._emit_event(
+                event=f"{op_name}_rejected",
+                code=reject_code,
+                state=cur_state,
+                generation=cur_gen,
+                workspace_id=ws_id,
+                view_id=view_id,
+                detail=f"{detail} | {reject_msg}",
+            )
+            return resp
 
-        self._emit_event(
-            event=f"{op_name}_authorized",
-            code=ErrorCode.OK,
-            state=ControlState.AGENT_RUNNING,
-            generation=op_gen,
-            workspace_id=op_ws,
-            view_id=view_id,
-            detail=f"op_id={op_id} {detail}",
-        )
-
-        # 锁外执行 X11 短动作，并在 finally 中释放按键 + 清空在途槽 + 唤醒接管等待者
+        assert executor is not None
+        # 授权审计与短动作均在锁外执行，写盘异常也必须释放在途槽。
         exec_error: tuple[ErrorCode, str] | None = None
         try:
+            self._emit_event(
+                event=f"{op_name}_authorized",
+                code=ErrorCode.OK,
+                state=ControlState.AGENT_RUNNING,
+                generation=op_gen,
+                workspace_id=op_ws,
+                view_id=view_id,
+                detail=f"op_id={op_id} {detail}",
+            )
             runner(executor)
         except DisplayUnavailableError as exc:
             exec_error = (ErrorCode.DISPLAY_UNAVAILABLE, str(exc))
@@ -559,13 +683,27 @@ class ControlArbiter:
             except Exception:
                 pass
             with self._cond:
-                self._inflight_op_id = None
-                self._must_observe = True
-                if exec_error is not None:
-                    self._last_reject_reason = exec_error[0].value
+                if self._workspace_id == op_ws and self._inflight_op_id == op_id:
+                    self._inflight_op_id = None
+                    self._must_observe = True
+                    if exec_error is not None:
+                        self._last_reject_reason = exec_error[0].value
+                    self._cond.notify_all()
                 post_state = self._state
                 post_gen = self._generation
-                self._cond.notify_all()
+                if exec_error is not None:
+                    # 外部程序的异常可能含命令行及输入原文，只在审计中保留详情。
+                    self._publish_locked(
+                        f"{op_name}_failed",
+                        op_name,
+                        "failed",
+                        exec_error[0],
+                        message=f"{op_name} 执行失败",
+                        **op_fields,
+                    )
+                else:
+                    preview = actual_text if len(actual_text) <= 16 else actual_text[:15] + "…"
+                    self._publish_locked(f"{op_name}_done", op_name, "done", text_preview=preview, **op_fields)
 
         if exec_error is not None:
             err_code, err_msg = exec_error
@@ -626,57 +764,51 @@ class ControlArbiter:
                     generation=self._generation,
                     message="当前已是人工可操作状态",
                 )
-            if self._state == ControlState.HANDOFF_PENDING:
-                # 另一个线程已在等待交接，跟随等待直至进入 HUMAN_CONTROL 或 STOPPED
-                while self._state == ControlState.HANDOFF_PENDING:
-                    remain = deadline - time.monotonic()
-                    if remain <= 0:
-                        return self.emergency_stop("handoff_timeout")
-                    self._cond.wait(timeout=min(0.5, remain))
-                return ToolResponse(
-                    ok=(self._state == ControlState.HUMAN_CONTROL),
-                    code=ErrorCode.OK if self._state == ControlState.HUMAN_CONTROL else ErrorCode.STOPPED,
-                    state=self._state,
-                    generation=self._generation,
-                    message="人工可操作" if self._state == ControlState.HUMAN_CONTROL else "交接期间工作区已停止",
-                )
-            if self._state not in (ControlState.IDLE, ControlState.AGENT_RUNNING):
-                return ToolResponse(
-                    ok=False,
-                    code=ErrorCode.INVALID_STATE,
-                    state=self._state,
-                    generation=self._generation,
-                    message=f"当前状态 {self._state.value} 不能发起接管",
-                )
-
-            self._state = ControlState.HANDOFF_PENDING
+            follower = self._state == ControlState.HANDOFF_PENDING
             pending_gen = self._generation
             executor = self._executor
-            self._cond.notify_all()
+            if not follower:
+                self._state = ControlState.HANDOFF_PENDING
+                self._publish_locked("takeover_pending", "takeover", "pending", reason=reason)
+                self._cond.notify_all()
 
-            while self._inflight_op_id is not None and self._state == ControlState.HANDOFF_PENDING:
+            # 发起者等在途槽，后续请求等发起者释键并完成交接。两者都在锁外清理超时。
+            stop_context = None
+            while (
+                self._state == ControlState.HANDOFF_PENDING
+                and self._generation == pending_gen
+                and (follower or self._inflight_op_id is not None)
+            ):
                 remain = deadline - time.monotonic()
                 if remain <= 0:
-                    # 在途动作超时未返回：绝不假报接管成功，立即转急停回收！
-                    stop_resp = self.emergency_stop("handoff_timeout")
+                    stop_context = self._begin_stop_locked("handoff_timeout")
+                    break
+                self._cond.wait(timeout=remain)
+
+            if stop_context is None:
+                if follower or self._state != ControlState.HANDOFF_PENDING or self._generation != pending_gen:
+                    if self._state == ControlState.HUMAN_CONTROL and self._generation == pending_gen + 1:
+                        return ToolResponse(True, ErrorCode.OK, self._state, self._generation, "人工可操作")
+                    timed_out = self._stop_reason == "handoff_timeout" and self._generation == pending_gen + 1
                     return ToolResponse(
                         ok=False,
-                        code=ErrorCode.HANDOFF_TIMEOUT,
-                        state=stop_resp.state,
-                        generation=stop_resp.generation,
-                        message="等待在途短动作收尾超时，已自动触发急停回收工作区",
-                        data=stop_resp.data,
+                        code=ErrorCode.HANDOFF_TIMEOUT if timed_out else ErrorCode.STOPPED,
+                        state=self._state,
+                        generation=self._generation,
+                        message="等待交接期间工作区已停止",
                     )
-                self._cond.wait(timeout=min(0.5, remain))
+                self._publish_locked("takeover_pending_drained", "takeover", "drained", reason=reason)
 
-            if self._state == ControlState.STOPPED:
-                return ToolResponse(
-                    ok=False,
-                    code=ErrorCode.STOPPED,
-                    state=self._state,
-                    generation=self._generation,
-                    message="等待交接期间工作区已停止",
-                )
+        if stop_context is not None:
+            stop_resp = self._finish_stop(stop_context)
+            return ToolResponse(
+                ok=False,
+                code=ErrorCode.HANDOFF_TIMEOUT,
+                state=stop_resp.state,
+                generation=stop_resp.generation,
+                message="等待交接超时，已自动触发急停回收工作区",
+                data=stop_resp.data,
+            )
 
         self._emit_event(
             event="takeover_pending_drained",
@@ -696,10 +828,13 @@ class ControlArbiter:
 
         # 二次拿锁确认未在释键期间发生急停，随后递增代次并开放人工操作
         with self._cond:
-            if self._state != ControlState.HANDOFF_PENDING:
+            if self._state != ControlState.HANDOFF_PENDING or self._generation != pending_gen:
+                code = ErrorCode.STOPPED if self._state == ControlState.STOPPED else ErrorCode.INVALID_STATE
+                if self._stop_reason == "handoff_timeout" and self._generation == pending_gen + 1:
+                    code = ErrorCode.HANDOFF_TIMEOUT
                 return ToolResponse(
                     ok=False,
-                    code=ErrorCode.STOPPED if self._state == ControlState.STOPPED else ErrorCode.INVALID_STATE,
+                    code=code,
                     state=self._state,
                     generation=self._generation,
                     message="释键期间工作区状态已变更",
@@ -709,6 +844,7 @@ class ControlArbiter:
             self._view_consumed = False
             self._must_observe = True
             self._state = ControlState.HUMAN_CONTROL
+            self._publish_locked("takeover_ready", "takeover", "ready", reason=reason)
             new_gen = self._generation
             self._cond.notify_all()
 
@@ -745,6 +881,7 @@ class ControlArbiter:
             self._view_consumed = False
             self._must_observe = True
             self._state = ControlState.AGENT_RUNNING
+            self._publish_locked("handback", "handback", "done")
             new_gen = self._generation
             self._cond.notify_all()
 
@@ -767,7 +904,6 @@ class ControlArbiter:
     def emergency_stop(self, reason: str = "ui_stop") -> ToolResponse:
         """急停或异常退出：锁内立刻关入口、递增代次、唤醒全部等待者；锁外关闭执行器并回收进程组。"""
         with self._cond:
-            ws_id = self._workspace_id
             if self._state == ControlState.STOPPED:
                 return ToolResponse(
                     ok=True,
@@ -776,18 +912,31 @@ class ControlArbiter:
                     generation=self._generation,
                     message=f"工作区已处于停止状态（原因：{self._stop_reason}）",
                 )
-            self._state = ControlState.STOPPED
-            self._generation += 1
-            self._latest_view_id = None
-            self._view_consumed = False
-            self._must_observe = True
-            self._stop_reason = reason
-            executor = self._executor
-            self._executor = None
-            stop_gen = self._generation
-            self._cond.notify_all()
+            stop_context = self._begin_stop_locked(reason)
+        return self._finish_stop(stop_context)
 
-        # 锁外关闭执行器并回收受管进程组，绝不堵住控制窗或等待者
+    def _begin_stop_locked(self, reason: str) -> _StopContext:
+        """只关入口并唤醒等待者，调用方必须退出最外层条件锁再清理。"""
+        self._state = ControlState.STOPPED
+        self._generation += 1
+        self._latest_view_id = None
+        self._view_consumed = False
+        self._must_observe = True
+        self._stop_reason = reason
+        context = _StopContext(
+            self._workspace_id, self._generation, reason, self._executor, self._on_emergency_stop
+        )
+        self._executor = None
+        self._publish_locked("stop_requested", "stop", "pending", ErrorCode.STOPPED, reason=reason)
+        self._cond.notify_all()
+        return context
+
+    def _finish_stop(self, stop_context: _StopContext) -> ToolResponse:
+        """锁外关闭原工作区执行器、回收进程并写审计。"""
+        executor = stop_context.executor
+        reason = stop_context.reason
+        ws_id = stop_context.workspace_id
+        stop_gen = stop_context.generation
         if executor is not None:
             try:
                 executor.release_all_keys()
@@ -799,12 +948,16 @@ class ControlArbiter:
                 pass
 
         cleanup_info: dict[str, Any] = {}
-        if self._on_emergency_stop is not None:
+        if stop_context.cleanup is not None:
             try:
-                cleanup_info = self._on_emergency_stop(reason) or {}
+                cleanup_info = stop_context.cleanup(reason) or {}
             except Exception as exc:
                 cleanup_info = {"cleanup_error": str(exc)}
 
+        with self._cond:
+            self._publish_locked(
+                "emergency_stop", "stop", "done", ErrorCode.STOPPED, workspace_id=ws_id, reason=reason
+            )
         self._emit_event(
             event="emergency_stop",
             code=ErrorCode.STOPPED,

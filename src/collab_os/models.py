@@ -189,3 +189,41 @@ class EventRecord:
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), ensure_ascii=False)
+
+
+@dataclass(frozen=True, slots=True)
+class UiEvent:
+    """按仲裁器内的状态变更顺序发布，独立于完整审计记录。"""
+
+    seq: int
+    monotonic_ts: float
+    workspace_id: str
+    generation: int
+    state: str
+    event: str
+    code: str
+
+    action: str = ""
+    phase: str = ""
+    op_id: str = ""
+    view_id: str = ""
+
+    x: int | None = None
+    y: int | None = None
+    width: int | None = None
+    height: int | None = None
+
+    text_preview: str = ""
+    text_length: int | None = None
+    key: str = ""
+
+    request_generation: int | None = None
+    action_generation: int | None = None
+    reason: str = ""
+    message: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class UiEventBatch:
+    events: tuple[UiEvent, ...]
+    dropped: int = 0
