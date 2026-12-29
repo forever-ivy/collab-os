@@ -1,0 +1,480 @@
+"""Public GUI entry point and lifetime owner of both native and Qt surfaces."""
+
+from __future__ import annotations
+
+import threading
+from typing import TYPE_CHECKING
+
+from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import (
+    QApplication,
+    QHBoxLayout,
+    QMainWindow,
+    QVBoxLayout,
+    QWidget,
+)
+
+from collab_os.models import ControlState as State
+from collab_os.models import WorkspaceConfig
+
+from .controller import UiController, UiEventBatchLike
+from .hud import HudPill
+from .inspector_drawer import BLOCKED, InspectorDrawer
+from .orb_widget import GlowFrame
+from .overlay import ViewportOverlayWindow
+from .theme import GUTTER, STYLE, TAKEOVER_STATES, guard_message
+from .viewport import NativeViewport, ViewportTransform
+from .x11_host import HostError, X11Host
+
+if TYPE_CHECKING:
+    from collab_os.arbiter import ControlArbiter
+    from collab_os.workspace import WorkspaceManager
+
+
+class CodexWindow(QMainWindow):
+    def __init__(
+        self,
+        *,
+        config: WorkspaceConfig,
+        workspace_manager: WorkspaceManager,
+        arbiter: ControlArbiter,
+        mcp_url: str,
+        always_on_top: bool = False,
+        overlay_enabled: bool = True,
+        shutdown_event: threading.Event | None = None,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self.closing = self.released = False
+        self._preparing = False
+        self._top_xid = None
+        self._snapshot = arbiter.snapshot()
+        self._focus_tries = 0
+        self._collapsed_width = None
+        self.setWindowTitle("Collab OS · 协作工作区")
+        if always_on_top:
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
+        self.setStyleSheet(STYLE)
+        self.host = X11Host(self)
+        self.controller = UiController(
+            config=config, workspace_manager=workspace_manager, arbiter=arbiter, parent=self
+        )
+        shell = QWidget(objectName="shell")
+        self.setCentralWidget(shell)
+        column = QVBoxLayout(shell)
+        column.setContentsMargins(GUTTER, GUTTER, GUTTER, GUTTER)
+        column.setSpacing(GUTTER)
+        self.hud = HudPill()
+        column.addWidget(self.hud)
+        body = QHBoxLayout()
+        body.setSpacing(0)
+        column.addLayout(body, 1)
+        self.frame = GlowFrame()
+        inside = QVBoxLayout(self.frame)
+        inside.setContentsMargins(7, 7, 7, 7)
+        self.viewport = NativeViewport(self.host)
+        inside.addWidget(self.viewport)
+        body.addWidget(self.frame, 1)
+        self.drawer = InspectorDrawer(mcp_url)
+        body.addWidget(self.drawer)
+        self.overlay = None
+        self._layout_timer = QTimer(self, singleShot=True)
+        self._layout_timer.timeout.connect(self._sync_geometry)
+        self._focus_timer = QTimer(self, interval=35, singleShot=True)
+        self._focus_timer.timeout.connect(self._try_human)
+        self._monitor = QTimer(self, interval=1500)
+        self._monitor.timeout.connect(self._check_overlay)
+        if overlay_enabled and self.host.supports_overlay():
+            try:
+                self.overlay = ViewportOverlayWindow(self)
+                self.overlay.takeoverRequested.connect(self._takeover)
+                self._monitor.start()
+            except Exception as exc:  # noqa: BLE001 - optional native effect must fail independently
+                self.overlay = None
+                self.hud.notify(f"已关闭透明动画 · {exc}", 5000)
+        self._shutdown_event = shutdown_event
+        self._signals = QTimer(self, interval=100)
+        if shutdown_event is not None:
+            self._signals.timeout.connect(self._check_shutdown)
+            self._signals.start()
+        self.hud.pin.setChecked(always_on_top)
+        self.hud.pin.setEnabled(self.host.available)
+        self.hud.pin.toggled.connect(self._pin)
+        self.hud.drawer.toggled.connect(self._inspect)
+        self.drawer.widthChanged.connect(self._drawer_width)
+        self.hud.apps.changed.connect(self.viewport.apps.select)
+        self.viewport.apps.changed.connect(self.hud.apps.select)
+        for item in (self.hud, self.viewport):
+            item.apps.select(config.app_preset)
+            item.start.clicked.connect(self._start)
+        self.hud.takeover.clicked.connect(lambda: self._takeover("ui_button"))
+        self.hud.handback.clicked.connect(self._handback)
+        self.hud.stop.clicked.connect(lambda: self._stop("ui_stop"))
+        self.host.emergency.connect(self._hotkey)
+        self.viewport.geometryChanged.connect(self._schedule)
+        self.viewport.parentInvalidated.connect(self._parent_lost)
+        self.viewport.takeoverRequested.connect(self._takeover)
+        self.controller.workspaceStarted.connect(self._bind)
+        self.controller.snapshotChanged.connect(self._render)
+        self.controller.eventsReceived.connect(self._events)
+        self.controller.processesChanged.connect(self.drawer.set_processes)
+        self.controller.operationFailed.connect(self._error)
+        self.controller.shutdownReady.connect(self._release)
+        QApplication.instance().installEventFilter(self)
+        QApplication.instance().aboutToQuit.connect(self._before_quit)
+        area = self.screen().availableGeometry()
+        width, height = ViewportTransform.from_dpr(
+            config.screen_width, config.screen_height, self.devicePixelRatioF()
+        ).logical_size
+        self.resize(min(area.width(), max(620, width + 34)), min(area.height() - 40, max(470, height + 102)))
+        self.controller.publish(force=True)
+        if not self.host.available:
+            self.viewport.caption.setText("请在 Xorg 下启动，或使用 --ui tk")
+            self.hud.notify(self.host.error, 6000)
+
+    def _check_shutdown(self):
+        if self._shutdown_event.is_set():
+            self.close()
+
+    def _check_overlay(self):
+        if self.overlay and not self.host.supports_overlay():
+            self._disable_overlay()
+
+    def _disable_overlay(self):
+        self._monitor.stop()
+        if self.overlay.isActiveWindow():
+            self.activateWindow()
+        self.overlay.shutdown()
+        self.overlay.deleteLater()
+        self.overlay = None
+        self.hud.notify("透明动画不可用，原生输入保护仍在运行")
+
+    def _error(self, name, text):
+        if not self.closing:
+            self.hud.notify(text, 5500)
+
+    def _start(self):
+        c = self.controller
+        if self.closing or self._preparing or not c.can_start(c.arbiter.snapshot()):
+            return
+        self._preparing = True
+        try:
+            xid = self.viewport.prepare_host(self.config.screen_width, self.config.screen_height)
+            if self.closing:
+                return
+            c.start(preset=self.hud.apps.selected, parent_xid=xid)
+        except (RuntimeError, ValueError) as exc:
+            self.viewport.release_host()
+            self.hud.notify(str(exc), 6000)
+        finally:
+            self._preparing = False
+
+    def _bind(self, handle):
+        try:
+            self.viewport.bind_workspace(handle)
+            if self.overlay:
+                rect = self.viewport.global_content_rect()
+                if not rect.isEmpty():
+                    self.overlay.sync_geometry(rect, self.viewport.transform(rect))
+        except HostError as exc:
+            self.hud.notify(str(exc), 5000)
+            self._stop("embed_parent_lost")
+
+    def _takeover(self, reason):
+        if self.viewport.workspace_id and not self.closing:
+            self.controller.takeover(reason)
+
+    def _block(self):
+        self._focus_timer.stop()
+        self._focus_tries = 0
+        if not self.viewport.blocked:
+            self.viewport.set_input_blocked(True)
+            self.viewport.focus_controller()
+
+    def _handback(self):
+        self._block()
+        self.controller.handback()
+
+    def _stop(self, reason):
+        if not self.closing:
+            self._block()
+            self.controller.emergency_stop(reason)
+
+    def _parent_lost(self):
+        self.hud.notify("嵌入窗口已失效，正在停止工作区", 5000)
+        self._stop("embed_parent_lost")
+
+    def _try_human(self):
+        c, view = self.controller, self.viewport
+        if (
+            self.closing
+            or c.stopping
+            or c.returning
+            or view.invalid
+            or not view.workspace_id
+            or not self.isActiveWindow()
+            or self.isMinimized()
+            or not view.isVisible()
+        ):
+            return
+        latest = c.arbiter.snapshot()
+        if (
+            latest["state"] != State.HUMAN_CONTROL
+            or latest["workspace_id"] != view.workspace_id
+            or latest["generation"] != self._snapshot["generation"]
+        ):
+            return
+        # Hiding the tool can route ButtonRelease to InputShield, bypassing
+        # Qt's cached mouse state. Query the physical server before unblocking.
+        if self.host.buttons_down():
+            if not view.invalid:
+                self._focus_timer.start()
+            return
+        view.set_input_blocked(False)
+        if view.focus_workspace():
+            self._focus_tries = 0
+            return
+        view.set_input_blocked(True)
+        self._focus_tries += 1
+        if self._focus_tries < 12:
+            self._focus_timer.start()
+        else:
+            self.hud.notify("工作区尚未获得焦点，请重新激活控制窗", 4500)
+
+    def _render(self, snapshot):
+        if self.closing:
+            return
+        c, view = self.controller, self.viewport
+        state = State(snapshot["state"])
+        self._snapshot = snapshot
+        ready = c.can_start(snapshot) and self.host.available
+        self.drawer.set_snapshot(snapshot)
+        self.hud.set_state(
+            state,
+            starting=c.starting,
+            stopping=c.stopping,
+            taking=c.takeover_requested,
+            returning=c.returning,
+            can_start=ready,
+        )
+        view.start.setEnabled(ready)
+        view.apps.setEnabled(ready)
+        self.frame.set_state(state)
+        if self.overlay:
+            self.overlay.set_context(snapshot["workspace_id"], snapshot["generation"])
+            self.overlay.taking = c.takeover_requested
+            if self.overlay.isActiveWindow() and state == State.HUMAN_CONTROL:
+                # Some QPA plugins temporarily activate a non-focusable tool.
+                self.activateWindow()
+            self.overlay.set_control_state(state)
+            if c.stopping:
+                self.overlay.hide()
+                self.overlay.clear_animations()
+        if state == State.HUMAN_CONTROL and not (c.returning or c.stopping):
+            if view.blocked and not self._focus_timer.isActive() and self._focus_tries < 12:
+                self._try_human()
+        else:
+            self._block()
+        if (
+            state == State.STOPPED
+            and view.parent_xid
+            and not self._preparing
+            and not c.starting
+            and not c.stopping
+            and c.wm.handle is None
+        ):
+            view.release_host()
+        self._schedule()
+
+    def _events(self, batch: UiEventBatchLike):
+        if self.closing:
+            return
+        self.drawer.append_events(batch.events, batch.dropped)
+        if self.overlay and batch.dropped:
+            self.overlay.clear_animations()
+        for event in batch.events:
+            if (event.workspace_id, event.generation) != (
+                self._snapshot["workspace_id"],
+                self._snapshot["generation"],
+            ):
+                continue
+            if event.phase in BLOCKED and (not self.overlay or not self.overlay.isVisible()):
+                self.hud.notify(guard_message(event.code))
+            if self.overlay:
+                self.overlay.consume_event(event)
+
+    def _inspect(self, expanded):
+        if expanded and not self.drawer.width():
+            self._collapsed_width = self.width()
+        self.drawer.set_expanded(expanded)
+        self.controller.set_inspecting(expanded)
+
+    def _drawer_width(self, width):
+        if self._collapsed_width and not (self.isMaximized() or self.isFullScreen()):
+            available = self.screen().availableGeometry()
+            target = min(available.width(), self._collapsed_width + width)
+            self.resize(target, self.height())
+            if self.frameGeometry().right() > available.right():
+                self.move(
+                    max(available.left(), available.right() - self.frameGeometry().width() + 1), self.y()
+                )
+        self._schedule()
+
+    def _pin(self, enabled):
+        if not self.host.set_above(enabled):
+            self.hud.notify("窗口管理器未接受置顶请求")
+
+    def _schedule(self):
+        if not self.closing and not self._layout_timer.isActive():
+            self._layout_timer.start(0)
+
+    def _sync_geometry(self):
+        if self.closing or not self.isVisible() or self.isMinimized():
+            return
+        if self.host.available and self._top_xid != int(self.winId()):
+            self._top_xid = int(self.winId())
+            if not self.host.register_window(self._top_xid):
+                self.hud.notify("Ctrl+Shift+Esc 不可用，请使用急停按钮", 6000)
+            if self.hud.pin.isChecked():
+                self._pin(True)
+        view = self.viewport
+        if view.parent_xid and not view.invalid:
+            view.sync_size()
+        if not self.overlay:
+            return
+        rect = view.global_content_rect()
+        if (
+            not (self.isActiveWindow() or self.overlay.isActiveWindow())
+            or rect.isEmpty()
+            or not view.workspace_id
+            or self._snapshot["state"] not in (*TAKEOVER_STATES, State.HANDOFF_PENDING)
+            or self.controller.stopping
+        ):
+            self.overlay.hide()
+            return
+        self.overlay.sync_geometry(rect, view.transform(rect))
+        if not self.overlay.isVisible():
+            self.overlay.show()
+            if (
+                QGuiApplication.platformName() == "xcb"
+                and self.overlay.windowHandle().format().alphaBufferSize() <= 0
+            ):
+                self._disable_overlay()
+
+    def _hotkey(self):
+        if self.controller.arbiter.snapshot()["state"] != State.STOPPED or self.controller.starting:
+            self._stop("esc_hotkey")
+
+    def eventFilter(self, obj, event):
+        kind = event.type()
+        if self.closing:
+            return False
+        if obj is self.overlay and kind == QEvent.Type.WindowDeactivate:
+            self._schedule()
+        if obj is self:
+            if self.overlay and kind in (QEvent.Type.Hide, QEvent.Type.WindowStateChange):
+                self.overlay.hide()
+            if kind == QEvent.Type.WinIdChange:
+                self._top_xid = None
+                self.viewport.invalidate()
+            if kind in (
+                QEvent.Type.Move,
+                QEvent.Type.Resize,
+                QEvent.Type.Show,
+                QEvent.Type.Hide,
+                QEvent.Type.WindowStateChange,
+                QEvent.Type.WindowActivate,
+                QEvent.Type.WindowDeactivate,
+                QEvent.Type.WinIdChange,
+                QEvent.Type.DevicePixelRatioChange,
+                QEvent.Type.ScreenChangeInternal,
+            ):
+                self._schedule()
+            if kind == QEvent.Type.WindowActivate and self._snapshot["state"] == State.HUMAN_CONTROL:
+                self._focus_tries = 0
+                self._focus_timer.start()
+        if (
+            kind not in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
+            or event.key() != Qt.Key.Key_Escape
+            or not isinstance(obj, QWidget)
+            or obj.window() not in (self, self.overlay)
+        ):
+            return False
+        state = self.controller.arbiter.snapshot()["state"]
+        if state == State.STOPPED and not self.controller.starting:
+            return False
+        modifiers = event.modifiers()
+        combo = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
+        if modifiers != combo and (
+            modifiers != Qt.KeyboardModifier.NoModifier or state == State.HUMAN_CONTROL
+        ):
+            return False
+        event.accept()
+        if kind == QEvent.Type.KeyPress and not event.isAutoRepeat():
+            self._stop("esc_hotkey")
+        return True
+
+    def closeEvent(self, event):
+        if self.released:
+            event.accept()
+            return
+        event.ignore()
+        if self.closing:
+            return
+        self.closing = True
+        self._signals.stop()
+        self._layout_timer.stop()
+        self._monitor.stop()
+        self.drawer.animation.stop()
+        self._block()
+        if self.overlay:
+            self.overlay.shutdown()
+        self.centralWidget().setEnabled(False)
+        for widget in (self.frame, self.hud.orb, self.viewport.orb):
+            widget.timer.stop()
+        self.controller.shutdown()
+
+    def _before_quit(self):
+        if not self.closing:
+            self.close()
+        self.controller.finish_before_quit()
+
+    def _release(self):
+        self.closing = True
+        app = QApplication.instance()
+        app.removeEventFilter(self)
+        app.aboutToQuit.disconnect(self._before_quit)
+        if self.overlay:
+            self.overlay.shutdown()
+        self.host.unregister_window()
+        self.viewport.release_host()
+        self.host.close()
+        self.released = True
+        self.close()
+
+
+def run_codex_ui(
+    *,
+    config: WorkspaceConfig,
+    workspace_manager: WorkspaceManager,
+    arbiter: ControlArbiter,
+    mcp_url: str,
+    always_on_top: bool = False,
+    overlay_enabled: bool = True,
+    shutdown_event: threading.Event | None = None,
+) -> int:
+    if threading.current_thread() is not threading.main_thread():
+        raise RuntimeError("Codex 控制窗必须在主线程启动")
+    app = QApplication.instance() or QApplication([])
+    window = CodexWindow(
+        config=config,
+        workspace_manager=workspace_manager,
+        arbiter=arbiter,
+        mcp_url=mcp_url,
+        always_on_top=always_on_top,
+        overlay_enabled=overlay_enabled,
+        shutdown_event=shutdown_event,
+    )
+    window.show()
+    return app.exec()
