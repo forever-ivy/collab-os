@@ -35,6 +35,18 @@ from .models import (
 _STOP_IO_TIMEOUT = 0.35
 
 
+def _accepts_keyword(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD
+        or (p.name == name and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY))
+        for p in params
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _StopContext:
     workspace_id: str
@@ -915,21 +927,24 @@ class ControlArbiter:
             ws_id, gen, executor = self._workspace_id, self._generation, self._executor
         return self._complete_handoff(ControlState.HUMAN_CONTROL, ws_id, gen, executor, deadline)
 
-    def _reset_handback_ime(self, gen: int, deadline: float) -> str:
-        """返回失败原因。释键和重置共用截止时间，回调不得在仲裁锁内运行。"""
+    def _reset_handback_ime(self, ws_id: str, gen: int, deadline: float) -> str:
+        """返回失败原因。释键和重置共用截止时间，严格绑定目标工作区身份且绝不在仲裁锁内运行。"""
         with self._cond:
             callback = self._on_handback_reset_ime
         if callback is None:
             return ""
+        accepts_ws = _accepts_keyword(callback, "workspace_id")
 
         def reset() -> tuple[bool, str]:
             with self._cond:
                 # 释键或调度期间可能已急停并重启，不能重置新工作区的输入法。
-                if self._generation != gen or not self._returning:
+                if self._workspace_id != ws_id or self._generation != gen or not self._returning:
                     return False, "交还已取消"
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError
+            if accepts_ws:
+                return callback(remaining, workspace_id=ws_id)
             return callback(remaining)
 
         try:
@@ -967,7 +982,7 @@ class ControlArbiter:
         except Exception:  # noqa: BLE001 - 未知释键故障同样必须关闭写入口
             failure = ErrorCode.INTERNAL_ERROR
 
-        ime_error = self._reset_handback_ime(gen, deadline) if not takeover and failure is None else ""
+        ime_error = self._reset_handback_ime(ws_id, gen, deadline) if not takeover and failure is None else ""
         with self._cond:
             if self._state != expected or self._workspace_id != ws_id or self._generation != gen:
                 code = ErrorCode.STOPPED if self._state == ControlState.STOPPED else ErrorCode.INVALID_STATE

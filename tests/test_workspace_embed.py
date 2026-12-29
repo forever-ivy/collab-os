@@ -468,41 +468,48 @@ def test_ibus_failure_reaps_daemon_before_publishing_clean_environment(desktop, 
 def test_ime_reset_uses_private_env_and_common_deadline_then_verifies_engine(desktop, monkeypatch, initial):
     manager = desktop.wm
     assert manager.reset_input_method_for_agent() == (True, "")
-    manager.start_workspace(parent_xid=123)
+    handle = manager.start_workspace(parent_xid=123)
     observed = []
     budgets = []
-    engines = iter([initial, "xkb:us::eng"])
 
-    def run(cmd, *, env, timeout, check, **kwargs):
-        assert env == desktop.spawned["ibus"].env and check
+    def run(cmd, *, env, timeout, check=True, **kwargs):
+        assert env == desktop.spawned["ibus"].env
         observed.append(cmd)
         budgets.append(timeout)
-        output = next(engines) + "\n" if cmd == ["/bin/ibus", "engine"] else ""
+        if cmd[:2] == ["/bin/gdbus", "call"] and cmd[-1] == "org.freedesktop.IBus.CurrentInputContext":
+            return subprocess.CompletedProcess(cmd, 0, stdout="(objectpath '/org/freedesktop/IBus/InputContext_1',)\n")
+        output = "xkb:us::eng\n" if cmd == ["/bin/ibus", "engine"] else ""
         return subprocess.CompletedProcess(cmd, 0, stdout=output)
 
     monkeypatch.setattr(workspace.subprocess, "run", run)
-    assert manager.reset_input_method_for_agent(0.8) == (True, "")
+    assert manager.reset_input_method_for_agent(0.8, workspace_id=handle.workspace_id) == (True, "")
+    # Never sends synthetic Escape to application windows/dialogs.
+    assert not any("xdotool" in cmd[0] for cmd in observed)
+    probe = ["/bin/ibus", "engine"]
+    assert observed[-2:] == [[*probe, "xkb:us::eng"], probe]
+    assert 0 < budgets[-1] <= budgets[0] <= 0.8 and budgets == sorted(budgets, reverse=True)
+    # Stale workspace_id cannot reset a newer workspace's IBus.
+    ok_stale, reason_stale = manager.reset_input_method_for_agent(0.5, workspace_id="ws-other")
+    assert not ok_stale and "切换" in reason_stale
     manager.stop_all()
     assert manager.reset_input_method_for_agent() == (True, "")
-    probe = ["/bin/ibus", "engine"]
-    escape = [["/bin/xdotool", "key", "Escape"]] if initial == "libpinyin" else []
-    assert observed == [probe, *escape, [*probe, "xkb:us::eng"], probe]
-    assert 0 < budgets[-1] <= budgets[0] <= 0.8 and budgets == sorted(budgets, reverse=True)
 
 
-@pytest.mark.parametrize("failure", ["wrong_engine", "timeout", "deadline", "dead", "missing_escape", "failed"])
+@pytest.mark.parametrize("failure", ["wrong_engine", "timeout", "deadline", "dead", "missing_ibus", "failed"])
 def test_ime_reset_never_claims_success_without_engine_confirmation(desktop, monkeypatch, failure):
     manager = desktop.wm
-    manager.start_workspace(parent_xid=123)
+    handle = manager.start_workspace(parent_xid=123)
     if failure == "timeout":
         monkeypatch.setattr(workspace.subprocess, "run", Mock(side_effect=subprocess.TimeoutExpired("ibus", 0.1)))
     if failure == "dead":
         desktop.spawned["ibus"].proc.poll.return_value = 1
-    if failure == "missing_escape":
-        desktop.missing.add("xdotool")
+    if failure == "missing_ibus":
+        desktop.missing.add("ibus")
     if failure == "failed":
         monkeypatch.setattr(workspace.subprocess, "run", Mock(side_effect=subprocess.CalledProcessError(1, "ibus")))
-    ok, reason = manager.reset_input_method_for_agent(0 if failure == "deadline" else 0.5)
+    ok, reason = manager.reset_input_method_for_agent(
+        0 if failure == "deadline" else 0.5, workspace_id=handle.workspace_id
+    )
     assert not ok and reason
     if failure == "wrong_engine":
         assert "xkb:us::eng" in reason and "libpinyin" in reason
@@ -578,5 +585,34 @@ def test_unreadable_proc_keeps_pending_group_for_later_verification(monkeypatch)
     result = manager.stop_all()
     assert not result["cleanup_ok"] and "cannot scan" in result["cleanup_error"]
     assert manager._pending_pgids == {"mousepad": 404}
+    assert manager.has_pending_cleanup() is True
     assert manager.stop_all()["cleanup_ok"] and not manager._pending_pgids
+    assert manager.has_pending_cleanup() is False
     assert scan.call_count == 2
+
+
+def test_retry_after_residual_still_unlinks_stale_x11_lock_and_socket(monkeypatch):
+    manager = WorkspaceManager()
+    manager._handle = WorkspaceHandle("ws-lock", 142, ":142", "/auth", "", "mousepad", 100, 80)
+    manager._managed.append(workspace._ManagedProc("xephyr", Mock(returncode=0), 505, "Xephyr"))
+    monkeypatch.setattr(manager, "_terminate_process_group", Mock())
+    monkeypatch.setattr(workspace.time, "sleep", lambda _: None)
+    monkeypatch.setattr(workspace.os, "killpg", lambda *_args: None)
+
+    scan = Mock(side_effect=[[505], [505], [], []])
+    monkeypatch.setattr(workspace, "_pids_in_pgid", scan)
+
+    existing = {"/tmp/.X142-lock", "/tmp/.X11-unix/X142"}
+    unlinked = []
+    monkeypatch.setattr(workspace.os.path, "exists", lambda p: p in existing)
+    monkeypatch.setattr(workspace.os, "unlink", lambda p: (unlinked.append(p), existing.discard(p)))
+
+    first = manager.stop_all()
+    assert not first["cleanup_ok"] and manager.handle is None
+    assert unlinked == [] and manager.has_pending_cleanup() is True
+    assert 142 in manager._pending_displays
+
+    second = manager.stop_all()
+    assert second["cleanup_ok"] is True
+    assert set(unlinked) == {"/tmp/.X142-lock", "/tmp/.X11-unix/X142"}
+    assert manager.has_pending_cleanup() is False

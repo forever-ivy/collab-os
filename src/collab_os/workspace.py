@@ -133,11 +133,17 @@ class WorkspaceManager:
         self._stopping = threading.Event()
         self._handle: WorkspaceHandle | None = None
         self._managed: list[_ManagedProc] = []
-        self._private_ibus: tuple[dict[str, str], _ManagedProc] | None = None
+        self._private_ibus: tuple[str, dict[str, str], _ManagedProc] | None = None
         self._pending_pgids: dict[str, int] = {}
+        self._pending_displays: set[int] = set()
+        self._pending_runtime_dirs: set[str] = set()
         self._watchdog_thread: threading.Thread | None = None
         self._last_residual_pids: list[int] = []
         self._last_exit_statuses: dict[str, int | None] = {}
+
+    def has_pending_cleanup(self) -> bool:
+        """是否存在尚未确认回收完成的工作区句柄、受管进程组或 X11 锁资源。"""
+        return bool(self._handle is not None or self._pending_pgids or self._pending_displays)
 
     @property
     def handle(self) -> WorkspaceHandle | None:
@@ -266,7 +272,7 @@ class WorkspaceManager:
             time.sleep(0.02)
         return False
 
-    def _prepare_ibus(self, env: dict[str, str], runtime_dir: str) -> str:
+    def _prepare_ibus(self, env: dict[str, str], runtime_dir: str, workspace_id: str) -> str:
         """为嵌入应用准备独立会话。没有私有总线时绝不启动或替换宿主输入法。"""
         self._private_ibus = None
         for name in (
@@ -343,7 +349,7 @@ class WorkspaceManager:
             warning = f"工作区中文输入法不可用，私有 IBus 初始化失败：{reason}"
             logging.getLogger(__name__).info("%s", warning)
             return warning
-        self._private_ibus = (private_env, ibus)
+        self._private_ibus = (workspace_id, private_env, ibus)
         env.update(ime)
         return ""
 
@@ -373,40 +379,50 @@ class WorkspaceManager:
             if engine not in available:
                 raise WorkspaceError(f"未检测到 IBus {engine} 引擎")
 
-    def reset_input_method_for_agent(self, timeout_sec: float = 1.5) -> tuple[bool, str]:
-        """在同一截止时间内取消拼音预编辑并核实英文引擎。只使用本轮私有环境。"""
+    def reset_input_method_for_agent(
+        self,
+        timeout_sec: float = 1.5,
+        *,
+        workspace_id: str | None = None,
+    ) -> tuple[bool, str]:
+        """在同一截止时间内重置私有 IBus 预编辑并切回英文引擎，严格校验目标工作区归属。"""
         private = self._private_ibus
         if private is None:
+            handle = self._handle
+            if workspace_id is not None and handle is not None and handle.workspace_id != workspace_id:
+                return False, "目标工作区已切换，放弃输入法重置"
             return True, ""
-        env, ibus = private
+        priv_ws_id, env, ibus = private
+        if workspace_id is not None and priv_ws_id != workspace_id:
+            return False, "目标工作区已切换，放弃输入法重置"
         deadline = time.monotonic() + timeout_sec
 
         def remaining() -> float:
             if self._private_ibus is not private or ibus.proc.poll() is not None:
                 raise WorkspaceError("工作区私有 IBus 已退出或切换")
+            if workspace_id is not None and (
+                self._handle is not None and self._handle.workspace_id != workspace_id
+            ):
+                raise WorkspaceError("目标工作区已切换")
             budget = deadline - time.monotonic()
             if budget <= 0:
                 raise TimeoutError
             return budget
 
-        def run(*cmd: str) -> str:
+        def run(*cmd: str, check: bool = True) -> subprocess.CompletedProcess[str]:
             return subprocess.run(
                 list(cmd), env=env, capture_output=True, text=True, errors="replace",
-                timeout=remaining(), check=True,
-            ).stdout.strip()
+                timeout=remaining(), check=check,
+            )
 
         try:
             cli = shutil.which("ibus")
             if not cli:
                 raise WorkspaceError("找不到 ibus 命令")
-            # 切换引擎前让 GTK 客户端取消未提交的拼音。英文状态不发送 Escape，以免关闭对话框。
-            if run(cli, "engine") != "xkb:us::eng":
-                xdotool = shutil.which("xdotool")
-                if not xdotool:
-                    raise WorkspaceError("缺少 xdotool，无法取消预编辑")
-                run(xdotool, "key", "Escape")
+            # 直接在私有 IBus 环境中切回英文引擎 xkb:us::eng：既清空未提交拼音 preedit，
+            # 又不向应用窗口发送合成 Escape，避免误关模态对话框。
             run(cli, "engine", "xkb:us::eng")
-            engine = run(cli, "engine")
+            engine = run(cli, "engine").stdout.strip()
             remaining()
             if engine != "xkb:us::eng":
                 return False, f"私有 IBus 未切回 xkb:us::eng，当前为 {engine or '未知'}"
@@ -474,8 +490,8 @@ class WorkspaceManager:
         with self._op_lock:
             if self._handle is not None:
                 raise WorkspaceError("已有运行中的工作区，请先停止后再启动")
-            if self._pending_pgids:
-                raise WorkspaceError("上轮工作区仍有受管进程未回收，请先重试清理")
+            if self._pending_pgids or self._pending_displays:
+                raise WorkspaceError("上轮工作区仍有受管资源未回收，请先重试清理")
 
             xephyr_bin = shutil.which("Xephyr")
             openbox_bin = shutil.which("openbox")
@@ -528,7 +544,7 @@ class WorkspaceManager:
                 ime_warning = ""
                 if parent_xid is not None:
                     screen_size = detected_size or screen_size
-                    ime_warning = self._prepare_ibus(ws_env, runtime_dir)
+                    ime_warning = self._prepare_ibus(ws_env, runtime_dir, workspace_id)
 
                 # 2. 启动 Openbox 窗口管理器
                 openbox_cmd = [openbox_bin]
@@ -733,17 +749,30 @@ class WorkspaceManager:
                 pending[role] = pgid
                 residual.extend(left)
 
-        if runtime_dir and os.path.isdir(runtime_dir):
-            shutil.rmtree(runtime_dir, ignore_errors=True)
+        if runtime_dir:
+            self._pending_runtime_dirs.add(runtime_dir)
+        if display_num is not None:
+            self._pending_displays.add(display_num)
 
-        # 清理 Xephyr 被 SIGKILL 后可能遗留的本工作区 X11 锁与 Unix socket
-        if display_num is not None and not pending:
-            for stale_path in (f"/tmp/.X{display_num}-lock", f"/tmp/.X11-unix/X{display_num}"):
-                try:
-                    if os.path.exists(stale_path):
-                        os.unlink(stale_path)
-                except OSError:
-                    pass
+        if not pending:
+            for rdir in list(self._pending_runtime_dirs):
+                if os.path.isdir(rdir):
+                    shutil.rmtree(rdir, ignore_errors=True)
+                if not os.path.exists(rdir):
+                    self._pending_runtime_dirs.discard(rdir)
+
+            # 清理 Xephyr 被 SIGKILL 后可能遗留的本工作区 X11 锁与 Unix socket（支持跨重试持久化显示号）
+            for disp in list(self._pending_displays):
+                stale_ok = True
+                for stale_path in (f"/tmp/.X{disp}-lock", f"/tmp/.X11-unix/X{disp}"):
+                    try:
+                        if os.path.exists(stale_path):
+                            os.unlink(stale_path)
+                    except OSError as exc:
+                        stale_ok = False
+                        errors.append(f"清理 X11 锁 {stale_path} 失败：{exc}")
+                if stale_ok:
+                    self._pending_displays.discard(disp)
 
         self._managed.clear()
         self._handle = None
@@ -756,7 +785,7 @@ class WorkspaceManager:
             "reason": reason,
             "exit_statuses": self.last_exit_statuses,
             "residual_pids": self.last_residual_pids,
-            "cleanup_ok": self._handle is None and not pending and not errors,
+            "cleanup_ok": self._handle is None and not pending and not self._pending_displays and not errors,
             "cleanup_error": "；".join(errors),
         }
 

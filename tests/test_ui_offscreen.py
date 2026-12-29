@@ -1418,3 +1418,61 @@ def test_manual_resize_clamps_size_and_anchors_opposite_corner(make_window, monk
         else:
             assert win.geometry().topLeft() == initial.topLeft()
         win.setGeometry(initial)
+
+
+def test_close_event_revokes_launch_token_before_x11_grab_release(make_window, monkeypatch):
+    win, arb, wm, _ = make_window()
+    order = []
+    orig_cancel = arb.cancel_launch_token
+    orig_grab = win.host.set_escape_grab_enabled
+
+    def track_cancel(token=None):
+        order.append("cancel_token")
+        return orig_cancel(token)
+
+    def track_grab(enabled):
+        if not enabled:
+            order.append("disable_grab")
+        return orig_grab(enabled)
+
+    monkeypatch.setattr(arb, "cancel_launch_token", track_cancel)
+    monkeypatch.setattr(win.host, "set_escape_grab_enabled", track_grab)
+    wm.gate.clear()
+    win.viewport.start.click()
+    wait_for(lambda: win.controller.starting)
+    win.close()
+    wm.gate.set()
+    wait_for(lambda: win.released)
+    assert "cancel_token" in order and "disable_grab" in order
+    assert order.index("cancel_token") < order.index("disable_grab")
+
+
+def test_late_cancelled_launch_still_runs_rollback_after_shutdown_budget_expires(make_window, monkeypatch):
+    win, arb, wm, log = make_window()
+    monkeypatch.setattr(controller, "CLEANUP_TIMEOUT_SEC", 0.05)
+    wm.gate.clear()
+    win.viewport.start.click()
+    wait_for(lambda: win.controller.starting)
+    win.close()
+    time.sleep(0.12)
+    wm.gate.set()
+    wait_for(lambda: not win.controller.starting)
+    assert wm.handle is None
+    assert "reaped" in log
+    wait_for(lambda: win.released or win._cleanup_warning is not None)
+    if win._cleanup_warning is not None:
+        win._cleanup_warning.accept()
+    wait_for(lambda: win.released)
+
+
+def test_pending_cleanup_without_residual_pids_blocks_start_and_exposes_retry(make_window, monkeypatch):
+    win, arb, wm, _ = make_window()
+    pending = [True]
+    monkeypatch.setattr(wm, "has_pending_cleanup", lambda: pending[0], raising=False)
+    wm.last_residual_pids = []
+    win.controller.publish(force=True)
+    assert not win.viewport.start.isEnabled()
+    assert win.hud.stop.isVisible() and win.hud.stop.text() == "重试清理"
+    pending[0] = False
+    win.controller.publish(force=True)
+    assert win.viewport.start.isEnabled() and win.hud.stop.isHidden()

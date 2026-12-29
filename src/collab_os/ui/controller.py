@@ -213,14 +213,14 @@ class UiController(QObject):
                 # An attach may commit before its audit write raises.
                 snapshot = self.arbiter.snapshot()
                 if snapshot["workspace_id"] == handle.workspace_id and snapshot["state"] != State.STOPPED:
-                    self._cleanup_call(self.arbiter.emergency_stop, "attach_failed")
+                    self._rollback_call(self.arbiter.emergency_stop, "attach_failed")
                 else:
                     try:
                         if executor is not None:
                             executor.close()
                     finally:
                         reason = "launch_cancelled" if cancel.is_set() else "attach_failed"
-                        self._cleanup_call(self.wm.stop_all, reason=reason)
+                        self._rollback_call(self.wm.stop_all, reason=reason)
 
     def takeover(self, reason: str = "ui_button") -> None:
         if (
@@ -244,16 +244,20 @@ class UiController(QObject):
             return
         self._submit("handback", self._control, self.arbiter.handback)
 
-    def emergency_stop(self, reason: str = "ui_stop") -> None:
-        if self.closed or self.stopping:
+    def cancel_pending_launch(self) -> None:
+        """Synchronously revoke any in-flight launch eligibility with zero I/O (idempotent)."""
+        if self._cancel.is_set():
             return
         self.launch_epoch += 1
         self._cancel.set()
-        # Also runs synchronously on shutdown. The launch may already have
-        # passed its last Event check, with the emergency worker still queued.
         cancel = getattr(self.arbiter, "cancel_launch_token", None)
         if cancel:
             cancel(self._launch_token)
+
+    def emergency_stop(self, reason: str = "ui_stop") -> None:
+        if self.closed or self.stopping:
+            return
+        self.cancel_pending_launch()
         self._cleanup_deadline = monotonic() + CLEANUP_TIMEOUT_SEC
         self._retries = 0
         self._stop_reason = reason
@@ -270,6 +274,15 @@ class UiController(QObject):
             kwargs["timeout_sec"] = remaining
         return _bounded_call(lambda: method(*args, **kwargs), remaining)
 
+    def _rollback_call(self, method, *args, **kwargs):
+        # Late-returning cancelled launches must ALWAYS invoke rollback even if
+        # the outer shutdown wait budget already elapsed.
+        deadline = self._cleanup_deadline or monotonic() + CLEANUP_TIMEOUT_SEC
+        remaining = max(3.0, deadline - monotonic())
+        if _accepts_keyword(method, "timeout_sec"):
+            kwargs["timeout_sec"] = remaining
+        return _bounded_call(lambda: method(*args, **kwargs), remaining)
+
     def _stop(self, reason, launch):
         # Never queue behind a pending takeover, a launch, or a slow /proc scan.
         snapshot = self.arbiter.snapshot()
@@ -279,11 +292,19 @@ class UiController(QObject):
             result = self._cleanup_call(self.arbiter.emergency_stop, reason)
         finally:
             if launch:
-                # The initial STOPPED response can predate a late attach.
-                launch.exception(timeout=max(0, self._cleanup_deadline - monotonic()))
+                # The initial STOPPED response can predate a late attach or rollback.
+                launch.exception(timeout=max(0.0, self._cleanup_deadline - monotonic()))
                 if self.arbiter.snapshot()["state"] != State.STOPPED:
                     result = self._cleanup_call(self.arbiter.emergency_stop, reason)
+                elif self._wm_has_pending_cleanup():
+                    result = self._retry_cleanup()
         return result
+
+    def _wm_has_pending_cleanup(self) -> bool:
+        check = getattr(self.wm, "has_pending_cleanup", None)
+        if check:
+            return bool(check())
+        return self.wm.handle is not None or bool(getattr(self.wm, "last_residual_pids", []))
 
     def _retry_cleanup(self):
         if self.arbiter.snapshot()["state"] != State.STOPPED:
@@ -306,6 +327,8 @@ class UiController(QObject):
             problems.append(str(data.get("cleanup_error") or getattr(result, "message", "") or "清理未完成"))
         if snapshot["state"] != State.STOPPED or self.wm.handle is not None:
             problems.append("工作区仍在运行")
+        elif self._wm_has_pending_cleanup():
+            problems.append("存在未确认回收的受管资源")
         residual = getattr(self.wm, "last_residual_pids", []) or data.get("residual_pids", [])
         if residual:
             problems.append(f"残留 PID {', '.join(map(str, residual))}")
@@ -341,8 +364,6 @@ class UiController(QObject):
 
     def _collect(self, name, epoch, workspace, future):
         del self._tasks[name]
-        if name == "start":
-            self._launch_token = None
         snapshot = self.arbiter.snapshot()
         current = epoch == self.launch_epoch and (name == "start" or workspace == snapshot["workspace_id"])
         error = future.exception()
@@ -351,9 +372,7 @@ class UiController(QObject):
         elif error is not None:
             if current:
                 self.operationFailed.emit(name, str(error))
-                if name == "start" and (
-                    self.wm.handle is not None or getattr(self.wm, "last_residual_pids", [])
-                ):
+                if name == "start" and self._wm_has_pending_cleanup():
                     self.emergency_stop("startup_failed")
         elif current and not self.closing:
             result = future.result()
@@ -372,6 +391,8 @@ class UiController(QObject):
                     self.processesChanged.emit(result)
             elif not result.ok:
                 self.operationFailed.emit(name, result.message)
+        if name == "start":
+            self._launch_token = None
         if name != "scan":
             self.publish(force=True)
 

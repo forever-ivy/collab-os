@@ -614,6 +614,8 @@ class CodexWindow(QMainWindow):
         if self.closing:
             return
         self.closing = True
+        # Revoke any in-flight launch eligibility synchronously BEFORE any X11 I/O.
+        self.controller.cancel_pending_launch()
         self._signals.stop()
         self._layout_timer.stop()
         self._monitor.stop()
