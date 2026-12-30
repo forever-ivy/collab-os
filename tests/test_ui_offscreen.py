@@ -1476,3 +1476,212 @@ def test_pending_cleanup_without_residual_pids_blocks_start_and_exposes_retry(ma
     pending[0] = False
     win.controller.publish(force=True)
     assert win.viewport.start.isEnabled() and win.hud.stop.isHidden()
+
+
+def test_hud_icon_buttons_share_focusable_base_size_spacing_and_resize_exclusion(make_window):
+    from PySide6.QtWidgets import QPushButton
+
+    from collab_os.ui.hud import _IconButton
+
+    win, _, _, _ = make_window(overlay_enabled=False)
+    hud = win.hud
+    icon_buttons = (hud.close_dot, hud.minimize_dot, hud.window_actions, hud.pin, hud.drawer)
+    for item in icon_buttons:
+        assert isinstance(item, _IconButton)
+        assert isinstance(item, QPushButton)
+        assert item.width() >= 28 and item.height() >= 28
+        assert item.minimumWidth() >= 28 and item.minimumHeight() >= 28
+        assert item.focusPolicy() == Qt.FocusPolicy.StrongFocus
+        assert item.accessibleName()
+        for point in (item.rect().topLeft(), item.rect().bottomRight()):
+            assert not win._resize_edges(item.mapTo(win, point))
+    assert hud.minimize_dot.x() - (hud.close_dot.x() + hud.close_dot.width()) >= 6
+    assert hud.window_actions.x() - (hud.minimize_dot.x() + hud.minimize_dot.width()) >= 6
+    assert hud.drawer.x() - (hud.pin.x() + hud.pin.width()) >= 6
+
+
+def test_window_dot_keyboard_focus_renders_glyph_and_focus_ring(make_window):
+    win, _, _, _ = make_window(overlay_enabled=False)
+    win.activateWindow()
+    for dot, expected_tint in ((win.hud.close_dot, (255, 95, 87)), (win.hud.minimize_dot, (254, 188, 46))):
+        dot.clearFocus()
+        unfocused = dot.grab().toImage()
+        dot.setFocus(Qt.FocusReason.TabFocusReason)
+        QTest.qWait(10)
+        assert dot.hasFocus()
+        focused = dot.grab().toImage()
+        assert focused != unfocused
+        # Check that a blue focus ring pixel (#339CFF) is drawn near the border
+        ring_has_blue = any(
+            focused.pixelColor(x, y).blue() > 200 and focused.pixelColor(x, y).red() < 120
+            for x in range(focused.width())
+            for y in range(focused.height())
+            if x < 4 or x >= focused.width() - 4 or y < 4 or y >= focused.height() - 4
+        )
+        assert ring_has_blue
+        # Check that the active dot tint is painted inside the dot circle
+        r0, g0, b0 = expected_tint
+        cx, cy = focused.width() // 2, focused.height() // 2
+        has_tint = any(
+            abs(focused.pixelColor(x, y).red() - r0) < 40
+            and abs(focused.pixelColor(x, y).green() - g0) < 40
+            and abs(focused.pixelColor(x, y).blue() - b0) < 40
+            for x in range(cx - 6, cx + 7)
+            for y in range(cy - 6, cy + 7)
+        )
+        assert has_tint
+
+
+def test_keyboard_tab_order_reaches_all_controls_and_viewport_scroll(make_window):
+    win, _, _, _ = make_window(overlay_enabled=False)
+    launch(win)
+    win.activateWindow()
+    win.hud.close_dot.setFocus(Qt.FocusReason.TabFocusReason)
+    visited = [win.focusWidget()]
+    for _ in range(12):
+        win.focusNextChild()
+        current = win.focusWidget()
+        if current in visited:
+            break
+        visited.append(current)
+    expected = [
+        win.hud.close_dot,
+        win.hud.minimize_dot,
+        win.hud.window_actions,
+        *(b for b in win.hud.buttons if b.isVisible() and b.isEnabled()),
+        win.viewport.scroll,
+    ]
+    assert visited[: len(expected)] == expected
+    assert win.viewport.surface not in visited
+
+
+def test_window_actions_menu_and_shortcuts_move_resize_clamp_and_state(make_window, monkeypatch):
+    win, _, _, _ = make_window(overlay_enabled=False)
+    assert win.hud.window_actions.menu() is win.window_menu
+    available = QRect(100, 80, 1000, 700)
+    monkeypatch.setattr(win, "_available_geometry", lambda: QRect(available))
+    win.setMinimumSize(512, 360)
+    win.setGeometry(200, 180, 640, 440)
+
+    # Open menu via Alt+Space action and close it without triggering emergency stop
+    win.window_actions["open_menu"].trigger()
+    wait_for(win.window_menu.isVisible)
+    win.window_menu.close()
+
+    # Move presets and screen clamping
+    win.window_actions["move_center"].trigger()
+    assert win.geometry().center() == available.center()
+
+    win.window_actions["snap_left"].trigger()
+    assert win.geometry().left() == available.left()
+
+    win.window_actions["snap_right"].trigger()
+    assert win.geometry().right() == available.right()
+
+    before = win.geometry()
+    win.window_actions["step_left"].trigger()
+    assert win.geometry().x() == before.x() - codex_window.MOVE_STEP
+
+    win.window_actions["step_right"].trigger()
+    assert win.geometry().right() == available.right()
+
+    # Pushing far past edges clamps cleanly inside available geometry
+    for _ in range(30):
+        win.window_actions["step_up"].trigger()
+        win.window_actions["step_left"].trigger()
+    assert win.geometry().topLeft() == available.topLeft()
+    for _ in range(30):
+        win.window_actions["step_down"].trigger()
+        win.window_actions["step_right"].trigger()
+    assert win.geometry().bottomRight() == available.bottomRight()
+
+    # Resize presets and minimum/available clamping
+    win.setGeometry(200, 180, 640, 440)
+    win.window_actions["wider"].trigger()
+    assert win.width() == 640 + codex_window.RESIZE_STEP
+    win.window_actions["narrower"].trigger()
+    assert win.width() == 640
+    win.window_actions["taller"].trigger()
+    assert win.height() == 440 + codex_window.RESIZE_STEP
+    win.window_actions["shorter"].trigger()
+    assert win.height() == 440
+
+    for _ in range(20):
+        win.window_actions["narrower"].trigger()
+        win.window_actions["shorter"].trigger()
+    minimum = win._effective_minimum_size()
+    assert win.width() == minimum.width() and win.height() == minimum.height()
+
+    for _ in range(20):
+        win.window_actions["wider"].trigger()
+        win.window_actions["taller"].trigger()
+    assert win.width() == available.width() and win.height() == available.height()
+
+    win.window_actions["fit_workspace"].trigger()
+    fit_w, fit_h = codex_window.ViewportTransform.from_dpr(
+        win.config.screen_width, win.config.screen_height, win.devicePixelRatioF()
+    ).window_size(glass=False)
+    assert win.width() == min(fit_w, available.width())
+    assert win.height() == min(fit_h, available.height())
+
+    # Maximize / Restore toggles state and menu label
+    win.window_actions["maximize_restore"].trigger()
+    wait_for(win.isMaximized)
+    assert win.window_actions["maximize_restore"].text() == "还原"
+    win.window_actions["maximize_restore"].trigger()
+    wait_for(lambda: not win.isMaximized())
+    assert win.window_actions["maximize_restore"].text() == "最大化"
+
+    # Minimize and Close actions
+    win.window_actions["minimize"].trigger()
+    wait_for(win.isMinimized)
+    win.showNormal()
+    win.window_actions["close"].trigger()
+    wait_for(lambda: win.released)
+
+
+def test_viewport_keyboard_scrolling_when_blocked_and_human_handoff_unchanged(make_window):
+    win, arb, _, log = make_window(overlay_enabled=False)
+    win.resize(600, 420)
+    launch(win)
+    scroll = win.viewport.scroll
+    vbar = scroll.verticalScrollBar()
+    hbar = scroll.horizontalScrollBar()
+    assert scroll.focusPolicy() == Qt.FocusPolicy.StrongFocus
+    assert scroll.accessibleName()
+    assert win.viewport.surface.focusPolicy() == Qt.FocusPolicy.NoFocus
+    assert win.viewport.blocked
+    assert vbar.maximum() > 0 and hbar.maximum() > 0
+
+    geometry_events = []
+    win.viewport.geometryChanged.connect(lambda: geometry_events.append(True))
+    win.activateWindow()
+    scroll.setFocus(Qt.FocusReason.TabFocusReason)
+    assert scroll.hasFocus()
+
+    QTest.keyClick(scroll, Qt.Key.Key_Down)
+    assert vbar.value() > 0
+    QTest.keyClick(scroll, Qt.Key.Key_PageDown)
+    after_page = vbar.value()
+    assert after_page > 0
+    QTest.keyClick(scroll, Qt.Key.Key_End)
+    assert vbar.value() == vbar.maximum()
+    QTest.keyClick(scroll, Qt.Key.Key_Home)
+    assert vbar.value() == vbar.minimum()
+    QTest.keyClick(scroll, Qt.Key.Key_Right)
+    assert hbar.value() > 0
+    QTest.keyClick(scroll, Qt.Key.Key_Left)
+    assert geometry_events
+
+    # HUMAN_CONTROL focus handoff and Ctrl+Shift+Esc emergency stop remain intact
+    win.hud.takeover.click()
+    wait_for(lambda: not win.viewport.blocked)
+    assert ("focus", 1024, 680) in log
+    QTest.keyClick(
+        win,
+        Qt.Key.Key_Escape,
+        Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+    )
+    wait_for(lambda: arb.data["state"] == "STOPPED")
+    assert arb.stops == ["esc_hotkey"]
+

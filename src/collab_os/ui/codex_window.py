@@ -6,10 +6,12 @@ import sys
 import threading
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEvent, QRect, QRectF, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import (
+    QAction,
     QColor,
     QGuiApplication,
+    QKeySequence,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -19,6 +21,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QVBoxLayout,
     QWidget,
@@ -42,6 +45,8 @@ if TYPE_CHECKING:
 
 
 RESIZE_MARGIN = 8
+MOVE_STEP = 48
+RESIZE_STEP = 64
 RESIZE_CURSORS = {
     Qt.Edge.LeftEdge: Qt.CursorShape.SizeHorCursor,
     Qt.Edge.RightEdge: Qt.CursorShape.SizeHorCursor,
@@ -183,6 +188,7 @@ class CodexWindow(QMainWindow):
         self.hud.takeover.clicked.connect(lambda: self._takeover("ui_button"))
         self.hud.handback.clicked.connect(self._handback)
         self.hud.stop.clicked.connect(lambda: self._stop("ui_stop"))
+        self._init_window_menu()
         self.host.emergency.connect(self._hotkey)
         self.viewport.geometryChanged.connect(self._schedule)
         self.viewport.parentInvalidated.connect(self._parent_lost)
@@ -500,11 +506,134 @@ class CodexWindow(QMainWindow):
         elif cursor != self.cursor().shape():
             self.setCursor(cursor)
 
+    def _init_window_menu(self):
+        self.window_menu = QMenu("窗口操作", self)
+        self.window_menu.setAccessibleName("窗口操作菜单")
+        self.window_menu.aboutToShow.connect(self._sync_window_menu_labels)
+        self.window_actions = {}
+
+        def register(key, label, slot, shortcut="", menu=None):
+            action = QAction(label, self)
+            if shortcut:
+                action.setShortcut(QKeySequence(shortcut))
+                action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+            action.triggered.connect(slot)
+            self.addAction(action)
+            if menu is not None:
+                menu.addAction(action)
+            self.window_actions[key] = action
+            return action
+
+        register("open_menu", "打开窗口菜单", self._open_window_menu, "Alt+Space")
+        register("minimize", "最小化", self.showMinimized, "Ctrl+Alt+M", self.window_menu)
+        register("maximize_restore", "最大化", self._toggle_maximize_restore, "Ctrl+Alt+X", self.window_menu)
+        self.window_menu.addSeparator()
+
+        move_menu = self.window_menu.addMenu("移动窗口")
+        register("move_center", "居中", self._move_center, "Ctrl+Alt+C", move_menu)
+        register("snap_left", "贴靠左侧", self._snap_left, "Ctrl+Alt+Home", move_menu)
+        register("snap_right", "贴靠右侧", self._snap_right, "Ctrl+Alt+End", move_menu)
+        move_menu.addSeparator()
+        register("step_up", "向上微调", lambda: self._step_move(0, -MOVE_STEP), "Ctrl+Alt+Up", move_menu)
+        register("step_down", "向下微调", lambda: self._step_move(0, MOVE_STEP), "Ctrl+Alt+Down", move_menu)
+        register("step_left", "向左微调", lambda: self._step_move(-MOVE_STEP, 0), "Ctrl+Alt+Left", move_menu)
+        register("step_right", "向右微调", lambda: self._step_move(MOVE_STEP, 0), "Ctrl+Alt+Right", move_menu)
+
+        resize_menu = self.window_menu.addMenu("调整大小")
+        register("wider", "加宽", lambda: self._step_resize(RESIZE_STEP, 0), "Ctrl+Shift+Right", resize_menu)
+        register("narrower", "变窄", lambda: self._step_resize(-RESIZE_STEP, 0), "Ctrl+Shift+Left", resize_menu)
+        register("taller", "增高", lambda: self._step_resize(0, RESIZE_STEP), "Ctrl+Shift+Down", resize_menu)
+        register("shorter", "变矮", lambda: self._step_resize(0, -RESIZE_STEP), "Ctrl+Shift+Up", resize_menu)
+        resize_menu.addSeparator()
+        register("fit_workspace", "适应工作区", self._fit_workspace, "Ctrl+Alt+0", resize_menu)
+
+        self.window_menu.addSeparator()
+        register("close", "关闭", self.close, "Alt+F4", self.window_menu)
+        self.hud.window_actions.setMenu(self.window_menu)
+
+    def _sync_window_menu_labels(self):
+        maximized = self.isMaximized() or self.isFullScreen()
+        self.window_actions["maximize_restore"].setText("还原" if maximized else "最大化")
+
+    def _open_window_menu(self):
+        self._sync_window_menu_labels()
+        anchor = self.hud.window_actions.mapToGlobal(QPoint(0, self.hud.window_actions.height()))
+        self.window_menu.popup(anchor)
+        self.window_menu.setFocus()
+
+    def _toggle_maximize_restore(self):
+        if self.isMaximized() or self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showMaximized()
+        self._sync_window_menu_labels()
+
+    def _effective_minimum_size(self) -> QSize:
+        return self.minimumSize().expandedTo(self.minimumSizeHint())
+
+    def _available_geometry(self) -> QRect:
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        return screen.availableGeometry() if screen else self.geometry()
+
+    def _clamp_geometry(self, rect: QRect) -> QRect:
+        minimum = self._effective_minimum_size()
+        area = self._available_geometry()
+        width = max(minimum.width(), min(rect.width(), area.width()))
+        height = max(minimum.height(), min(rect.height(), area.height()))
+        max_x = max(area.left(), area.right() - width + 1)
+        max_y = max(area.top(), area.bottom() - height + 1)
+        x = min(max(rect.x(), area.left()), max_x)
+        y = min(max(rect.y(), area.top()), max_y)
+        return QRect(x, y, width, height)
+
+    def _apply_window_geometry(self, rect: QRect) -> None:
+        if self.isMaximized() or self.isFullScreen():
+            self.showNormal()
+        self.setGeometry(self._clamp_geometry(rect))
+        self._schedule()
+
+    def _move_center(self):
+        area = self._available_geometry()
+        rect = self._clamp_geometry(self.geometry())
+        rect.moveCenter(area.center())
+        self._apply_window_geometry(rect)
+
+    def _snap_left(self):
+        area = self._available_geometry()
+        rect = self._clamp_geometry(self.geometry())
+        rect.moveLeft(area.left())
+        self._apply_window_geometry(rect)
+
+    def _snap_right(self):
+        area = self._available_geometry()
+        rect = self._clamp_geometry(self.geometry())
+        rect.moveRight(area.right())
+        self._apply_window_geometry(rect)
+
+    def _step_move(self, dx: int, dy: int):
+        rect = QRect(self.geometry())
+        rect.translate(dx, dy)
+        self._apply_window_geometry(rect)
+
+    def _step_resize(self, dw: int, dh: int):
+        rect = QRect(self.geometry())
+        rect.setSize(QSize(rect.width() + dw, rect.height() + dh))
+        self._apply_window_geometry(rect)
+
+    def _fit_workspace(self):
+        glass = self.centralWidget().glass
+        width, height = ViewportTransform.from_dpr(
+            self.config.screen_width, self.config.screen_height, self.devicePixelRatioF()
+        ).window_size(glass=glass)
+        if self.drawer.isVisible() and self.drawer.width():
+            width += self.drawer.width()
+        self._apply_window_geometry(QRect(self.pos(), QSize(width, height)))
+
     def _drag_resize(self, point):
         edges, origin, initial = self._resize_drag
         delta = point - origin
         rect = QRect(initial)
-        minimum = self.minimumSize().expandedTo(self.minimumSizeHint())
+        minimum = self._effective_minimum_size()
         # QRect's right and bottom coordinates are inclusive. Keep the
         # opposite edges anchored even after dragging past minimumSize.
         if edges & Qt.Edge.LeftEdge:
