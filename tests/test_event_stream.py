@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import socket
 import threading
 import time
@@ -583,15 +584,58 @@ def test_launch_cancellation_and_supersession_are_atomic_even_when_already_stopp
 def test_audit_disk_failure_keeps_memory_events_and_never_strands_handoff(tmp_path, caplog):
     path = tmp_path / "events.jsonl"
     arbiter, _ = _ready(log_path=str(path))
-    path.unlink()
-    path.mkdir()
-    assert arbiter.request_takeover().ok
-    assert arbiter.handback().ok
-    assert arbiter.emergency_stop().data["cleanup_ok"] is True
-    assert "审计日志写入失败" in caplog.text
-    assert [e.event for e in arbiter.recent_events()][-4:] == [
-        "takeover_pending_drained", "takeover_ready", "handback", "emergency_stop"
-    ]
+    try:
+        path.unlink()
+        path.mkdir()
+        assert arbiter.request_takeover().ok
+        assert arbiter.handback().ok
+        assert arbiter.emergency_stop().data["cleanup_ok"] is True
+        assert "审计日志写入失败" in caplog.text
+        assert arbiter._log_fp is None and arbiter._log_stat is None
+        assert [e.event for e in arbiter.recent_events()][-4:] == [
+            "takeover_pending_drained", "takeover_ready", "handback", "emergency_stop"
+        ]
+
+        # 故障解除（删除同名目录）后，后续事件应自动恢复写盘
+        path.rmdir()
+        assert arbiter.attach_workspace("ws-recovered", FakeExecutor()).ok
+        recovered = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(recovered) == 1 and recovered[0]["workspace_id"] == "ws-recovered"
+    finally:
+        arbiter.close()
+
+
+def test_audit_log_recovers_after_rotation_and_parent_directory_removal(tmp_path):
+    log_dir = tmp_path / "nested"
+    path = log_dir / "events.jsonl"
+    rotated = log_dir / "events.jsonl.1"
+    arbiter, _ = _ready(log_path=str(path))
+    try:
+        initial_stat = arbiter._log_stat
+        initial_fp = arbiter._log_fp
+        assert initial_stat is not None and initial_fp is not None
+
+        # 模拟日志轮转：重命名原文件，后续事件应检测到 inode 变化并重建新文件
+        path.rename(rotated)
+        assert arbiter.request_takeover().ok
+        assert initial_fp.closed
+        assert arbiter._log_fp is not None and arbiter._log_fp is not initial_fp
+        assert arbiter._log_stat is not None and arbiter._log_stat != initial_stat
+
+        old_lines = [json.loads(line) for line in rotated.read_text(encoding="utf-8").splitlines() if line.strip()]
+        new_lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(old_lines) == 1 and old_lines[0]["event"] == "workspace_attached"
+        assert [line["event"] for line in new_lines] == ["takeover_pending_drained", "takeover_ready"]
+
+        # 模拟日志与父目录被整体删除，后续事件应重建目录并继续写盘
+        rotated.unlink()
+        path.unlink()
+        log_dir.rmdir()
+        assert arbiter.handback().ok
+        recreated = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert [line["event"] for line in recreated] == ["handback"]
+    finally:
+        arbiter.close()
 
 
 @pytest.mark.parametrize("result", [None, {"residual_pids": [11, 22]}, OSError("kill failed"), {"cleanup_error": "bad"}])

@@ -187,3 +187,25 @@ def test_failed_standalone_start_revokes_its_launch_token(services):
         app._start_standalone(services.manager, arbiter)
     assert not arbiter.bind_launch_workspace(1, "late")
     services.manager.stop_all.assert_not_called()
+
+
+def test_main_closes_arbiter_audit_log_on_exit(monkeypatch, services, tmp_path):
+    log_path = tmp_path / "events.jsonl"
+    created = []
+    real_cls = app.ControlArbiter
+
+    def capture_arbiter(*args, **kwargs):
+        instance = real_cls(*args, **kwargs)
+        created.append(instance)
+        return instance
+
+    monkeypatch.setattr(app, "ControlArbiter", capture_arbiter)
+
+    def stop(_seconds):
+        services.manager._on_xephyr_exit("xephyr_exited")
+
+    monkeypatch.setattr(app.time, "sleep", stop)
+    assert app.main(["--headless", "--log-path", str(log_path)]) == 0
+    assert len(created) == 1
+    assert created[0]._log_fp is None and created[0]._log_stat is None
+    assert log_path.exists() and log_path.read_text(encoding="utf-8").strip()

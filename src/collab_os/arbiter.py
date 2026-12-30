@@ -12,7 +12,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import islice
-from typing import Any
+from typing import Any, TextIO
 
 from .executor import (
     DesktopExecutor,
@@ -114,6 +114,9 @@ class ControlArbiter:
         # 事件日志独立锁（日志写盘绝不在仲裁器锁内执行）
         self._log_lock = threading.Lock()
         self._log_path = log_path
+        self._log_dir = os.path.dirname(os.path.abspath(log_path)) if log_path else ""
+        self._log_fp: TextIO | None = None
+        self._log_stat: tuple[int, int] | None = None
         self._events: deque[EventRecord] = deque(maxlen=500)
 
     def set_context_labels(self, *, trial: str | None = None, driver: str | None = None) -> None:
@@ -186,6 +189,50 @@ class ControlArbiter:
             )
         )
 
+    def _close_log_handle_locked(self) -> None:
+        fp = self._log_fp
+        self._log_fp = None
+        self._log_stat = None
+        if fp is not None:
+            try:
+                fp.close()
+            except OSError:
+                pass
+
+    def _ensure_log_handle_locked(self) -> TextIO:
+        assert self._log_path
+        if self._log_fp is not None:
+            if self._log_fp.closed:
+                self._close_log_handle_locked()
+            else:
+                try:
+                    st = os.stat(self._log_path)
+                except OSError:
+                    self._close_log_handle_locked()
+                else:
+                    if (st.st_dev, st.st_ino) != self._log_stat:
+                        self._close_log_handle_locked()
+        if self._log_fp is None:
+            if self._log_dir:
+                os.makedirs(self._log_dir, exist_ok=True)
+            fp = open(self._log_path, "a", encoding="utf-8", buffering=1)
+            try:
+                st = os.fstat(fp.fileno())
+            except OSError:
+                try:
+                    fp.close()
+                except OSError:
+                    pass
+                raise
+            self._log_fp = fp
+            self._log_stat = (st.st_dev, st.st_ino)
+        return self._log_fp
+
+    def close(self) -> None:
+        """关闭持久化审计日志文件句柄；若后续仍有事件，会按需重新打开。"""
+        with self._log_lock:
+            self._close_log_handle_locked()
+
     def _emit_event(
         self,
         *,
@@ -218,10 +265,10 @@ class ControlArbiter:
             self._events.append(rec)
             if self._log_path:
                 try:
-                    os.makedirs(os.path.dirname(os.path.abspath(self._log_path)), exist_ok=True)
-                    with open(self._log_path, "a", encoding="utf-8") as fp:
-                        fp.write(rec.to_json() + "\n")
+                    fp = self._ensure_log_handle_locked()
+                    fp.write(rec.to_json() + "\n")
                 except OSError as exc:
+                    self._close_log_handle_locked()
                     logging.getLogger(__name__).error("审计日志写入失败，已保留内存记录：%s", exc)
 
     def recent_events(self, limit: int = 100) -> list[EventRecord]:

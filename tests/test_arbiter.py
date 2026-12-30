@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import builtins
 import json
+import os
 import threading
 import time
 from pathlib import Path
+
+import pytest
 
 from collab_os.arbiter import ControlArbiter
 from collab_os.executor import FakeExecutor
@@ -291,3 +295,85 @@ def test_input_validation_text_too_long_and_key_whitelist(tmp_path: Path) -> Non
     assert len(lines) >= 5
     for field in ("trial", "driver", "workspace_id", "pid", "generation", "view_id", "event", "monotonic_ts", "code"):
         assert field in lines[-1]
+
+
+def test_audit_log_reuses_persistent_handle_and_flushes_immediately(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log_dir = tmp_path / "audit"
+    log_file = log_dir / "events.jsonl"
+    real_open = builtins.open
+    real_makedirs = os.makedirs
+    open_calls = 0
+    makedirs_calls = 0
+
+    def counting_open(file, *args, **kwargs):
+        nonlocal open_calls
+        if str(file) == str(log_file):
+            open_calls += 1
+        return real_open(file, *args, **kwargs)
+
+    def counting_makedirs(name, *args, **kwargs):
+        nonlocal makedirs_calls
+        if os.path.abspath(str(name)) == os.path.abspath(str(log_dir)):
+            makedirs_calls += 1
+        return real_makedirs(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", counting_open)
+    monkeypatch.setattr(os, "makedirs", counting_makedirs)
+
+    arbiter, _, _ = _make_ready_arbiter(log_path=str(log_file))
+    try:
+        first_fp = arbiter._log_fp
+        assert first_fp is not None and not first_fp.closed
+        assert open_calls == 1 and makedirs_calls == 1
+
+        for i in range(5):
+            _, obs = arbiter.observe(f"step-{i}")
+            assert obs is not None
+            resp = arbiter.click(obs.view_id, 10 + i, 20 + i, generation=obs.generation)
+            assert resp.ok
+
+        # 多次事件期间复用同一个打开句柄，且不重复调用 makedirs / open
+        assert arbiter._log_fp is first_fp
+        assert open_calls == 1 and makedirs_calls == 1
+
+        # 未调用 close() 时，每一条 JSONL 行也应立即对外部读取可见
+        lines = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(lines) == len(arbiter.recent_events(limit=100))
+        assert lines[-1]["event"] == "click_done"
+    finally:
+        arbiter.close()
+
+
+def test_audit_log_close_is_idempotent_and_lazily_reopens(tmp_path: Path) -> None:
+    log_file = tmp_path / "events.jsonl"
+    arbiter, _, _ = _make_ready_arbiter(log_path=str(log_file))
+    try:
+        _, obs = arbiter.observe("before-close")
+        assert obs is not None
+        first_fp = arbiter._log_fp
+        assert first_fp is not None and not first_fp.closed
+
+        arbiter.emergency_stop("done")
+        arbiter.close()
+        assert first_fp.closed
+        assert arbiter._log_fp is None and arbiter._log_stat is None
+
+        # 重复 close 必须幂等安全
+        arbiter.close()
+        lines_before = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert lines_before[-1]["event"] == "emergency_stop"
+
+        # 停止并 close 后再次挂载工作区，应按需以追加模式重新打开且不截断旧日志
+        reattach = arbiter.attach_workspace("ws-test-2", FakeExecutor(width=800, height=600), display_str=":99")
+        assert reattach.ok
+        assert arbiter._log_fp is not None and arbiter._log_fp is not first_fp and not arbiter._log_fp.closed
+
+        lines_after = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(lines_after) == len(lines_before) + 1
+        assert lines_after[: len(lines_before)] == lines_before
+        assert lines_after[-1]["workspace_id"] == "ws-test-2"
+    finally:
+        arbiter.close()

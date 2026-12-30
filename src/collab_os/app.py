@@ -244,6 +244,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             arbiter.emergency_stop("process_exit")
         finally:
+            arbiter.close()
             mcp_server.stop()
             signal.signal(signal.SIGINT, previous_int)
             signal.signal(signal.SIGTERM, previous_term)
