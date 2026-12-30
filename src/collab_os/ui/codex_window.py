@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 from collab_os.models import ControlState as State
 from collab_os.models import WorkspaceConfig
 
+from .a11y import StatusAnnouncer
 from .controller import UiController, UiEventBatchLike
 from .hud import HudPill
 from .inspector_drawer import BLOCKED, InspectorDrawer
@@ -138,7 +139,8 @@ class CodexWindow(QMainWindow):
         column = QVBoxLayout(shell)
         column.setContentsMargins(shadow, shadow, shadow, shadow)
         column.setSpacing(0)
-        self.hud = HudPill()
+        self.announcer = StatusAnnouncer(self)
+        self.hud = HudPill(announcer=self.announcer)
         column.addWidget(self.hud)
         body = QHBoxLayout()
         body.setSpacing(0)
@@ -162,6 +164,9 @@ class CodexWindow(QMainWindow):
             try:
                 self.overlay = ViewportOverlayWindow(self)
                 self.overlay.takeoverRequested.connect(self._takeover)
+                self.overlay.statusAnnounced.connect(
+                    lambda text, assertive: self.announcer.announce(text, assertive=assertive)
+                )
                 self._monitor.start()
             except Exception as exc:  # noqa: BLE001 - optional native effect must fail independently
                 self.overlay = None

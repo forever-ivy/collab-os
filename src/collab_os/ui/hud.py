@@ -1,5 +1,9 @@
 """Frameless title drag region and controls, independent of the X11 surface."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
@@ -17,15 +21,20 @@ from collab_os.models import ControlState as State
 from .orb_widget import OrbWidget
 from .theme import HUD_HEIGHT, STATES, TAKEOVER_STATES, TEXT, TOAST_MS
 
+if TYPE_CHECKING:
+    from .a11y import StatusAnnouncer
 
-def button(label, style="", tip=""):
+
+def button(label, style="", tip="", *, accessible_name="", accessible_description=""):
     item = QPushButton(label)
     item.setObjectName(style)
     item.setFixedHeight(28)
     item.setCursor(Qt.CursorShape.PointingHandCursor)
     if tip:
         item.setToolTip(tip)
-        item.setAccessibleName(tip)
+    item.setAccessibleName(accessible_name or tip or label)
+    if accessible_description:
+        item.setAccessibleDescription(accessible_description)
     return item
 
 
@@ -121,10 +130,12 @@ class Segment(QFrame):
 
 
 class HudPill(QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, announcer: StatusAnnouncer | None = None):
         super().__init__(parent)
         self.setFixedHeight(HUD_HEIGHT)
         self._drag_offset = None
+        self._announcer = announcer
+        self._last_announced_status = None
         row = QHBoxLayout(self)
         row.setContentsMargins(11, 0, 12, 0)
         row.setSpacing(0)
@@ -152,10 +163,34 @@ class HudPill(QWidget):
         row.addWidget(self.readout)
         row.addSpacing(8)
         row.addStretch()
-        self.start = button("启动", "primary")
-        self.takeover = button("接管", "primary", "接管工作区")
-        self.handback = button("交还", "primary", "交还给智能体")
-        self.stop = button("急停", "stop")
+        self.start = button(
+            "启动",
+            "primary",
+            "启动协作工作区",
+            accessible_name="启动工作区",
+            accessible_description="启动协作工作区",
+        )
+        self.takeover = button(
+            "接管",
+            "primary",
+            "接管工作区",
+            accessible_name="接管工作区",
+            accessible_description="从智能体接管工作区控制权",
+        )
+        self.handback = button(
+            "交还",
+            "primary",
+            "交还给智能体",
+            accessible_name="交还给智能体",
+            accessible_description="将工作区控制权交还给智能体",
+        )
+        self.stop = button(
+            "急停",
+            "stop",
+            "Esc",
+            accessible_name="急停",
+            accessible_description="紧急停止工作区，快捷键 Esc",
+        )
         self.pin = _Tool("pin", "窗口置顶 · 画中画")
         self.drawer = _Tool("drawer", "OS 透视")
         actions = QHBoxLayout()
@@ -173,7 +208,7 @@ class HudPill(QWidget):
         self.notice.hide()
         self._expiry = QTimer(self, singleShot=True)
         self._expiry.timeout.connect(self.clear_notice)
-        self.set_state(State.STOPPED)
+        self.set_state(State.STOPPED, announce=False)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -206,16 +241,21 @@ class HudPill(QWidget):
         self.notice.setText(metrics.elidedText(text, Qt.TextElideMode.ElideRight, max(0, width - 20)))
         self.notice.setGeometry(left, (self.height() - 30) // 2, width, 30)
 
-    def notify(self, text, duration=TOAST_MS):
+    def notify(self, text, duration=TOAST_MS, *, assertive=True):
+        unelided = " ".join(text.split())
         self.readout.hide()
         self.notice.setToolTip(text)
+        self.notice.setAccessibleName(unelided)
         self.notice.show()
         self.notice.raise_()
         self._position_notice()
         self._expiry.start(duration)
+        if self._announcer is not None and unelided:
+            self._announcer.announce(unelided, assertive=assertive)
 
     def clear_notice(self):
         self._expiry.stop()
+        self.notice.setAccessibleName("")
         self.notice.hide()
         if self.isEnabled():
             self.readout.show()
@@ -230,6 +270,7 @@ class HudPill(QWidget):
         returning=False,
         can_start=True,
         cleanup_error="",
+        announce=True,
     ):
         cleanup_failed = bool(cleanup_error)
         self.orb.set_state(State.AGENT_RUNNING if starting else state)
@@ -248,15 +289,57 @@ class HudPill(QWidget):
         stopped = state == State.STOPPED and not starting and not stopping
         self.start.setVisible(stopped and not cleanup_failed)
         self.start.setEnabled(can_start)
+        self.start.setAccessibleName("启动工作区")
+        if cleanup_failed:
+            self.start.setAccessibleDescription(f"工作区清理失败，请先重试清理：{cleanup_error}")
+        elif starting:
+            self.start.setAccessibleDescription("正在启动工作区")
+        elif stopping:
+            self.start.setAccessibleDescription("正在回收工作区")
+        elif not stopped:
+            self.start.setAccessibleDescription(f"工作区已运行（{label}）")
+        elif can_start:
+            self.start.setAccessibleDescription("启动协作工作区")
+        else:
+            self.start.setAccessibleDescription("当前不可启动工作区")
+
         self.takeover.setVisible(state in TAKEOVER_STATES and not (taking or starting or stopping))
+        self.takeover.setAccessibleName("接管工作区")
+        self.takeover.setAccessibleDescription(
+            "正在交接控制权" if taking else "从智能体接管工作区控制权"
+        )
+
         self.handback.setVisible(state == State.HUMAN_CONTROL and not stopping)
         self.handback.setEnabled(not returning)
+        self.handback.setAccessibleName("交还给智能体")
+        self.handback.setAccessibleDescription(
+            "正在交还控制权给智能体" if returning else "将工作区控制权交还给智能体"
+        )
+
         self.stop.setVisible(not stopped or cleanup_failed)
         self.stop.setText("重试清理" if cleanup_failed else "急停")
         self.stop.setEnabled(not stopping)
         shortcut = "Ctrl+Shift+Esc" if state == State.HUMAN_CONTROL else "Esc"
         self.stop.setToolTip(f"重试清理\n{cleanup_error}" if cleanup_failed else shortcut)
+        if cleanup_failed:
+            self.stop.setAccessibleName("重试清理")
+            self.stop.setAccessibleDescription(f"重试清理工作区进程：{cleanup_error}")
+        else:
+            self.stop.setAccessibleName("急停")
+            self.stop.setAccessibleDescription(
+                "正在回收工作区" if stopping else f"紧急停止工作区，快捷键 {shortcut}"
+            )
+
         self.keycap.setText("Ctrl+Shift+Esc" if state == State.HUMAN_CONTROL else "Esc 急停")
         self.keycap.setVisible(not stopped and not stopping)
         self.layout().activate()
         self._position_notice()
+
+        status_key = (state, label, cleanup_error)
+        if status_key != self._last_announced_status:
+            self._last_announced_status = status_key
+            if announce and self._announcer is not None:
+                if cleanup_failed:
+                    self._announcer.announce(f"工作区清理失败：{cleanup_error}", assertive=True)
+                else:
+                    self._announcer.announce(label, assertive=False)

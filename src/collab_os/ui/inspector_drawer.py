@@ -6,6 +6,8 @@ import time
 
 from PySide6.QtCore import QEasingCurve, QRectF, QSize, Qt, QVariantAnimation, Signal
 from PySide6.QtGui import (
+    QAccessible,
+    QAccessibleEvent,
     QColor,
     QPainter,
     QPen,
@@ -21,6 +23,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QScrollArea,
     QSizePolicy,
+    QStyle,
     QStyledItemDelegate,
     QTextEdit,
     QVBoxLayout,
@@ -29,6 +32,7 @@ from PySide6.QtWidgets import (
 
 from collab_os.models import ControlState as State
 
+from .a11y import bind_label
 from .hud import Segment
 from .orb_widget import tint
 from .theme import BLUE, DRAWER_WIDTH, MUTED, RED, STATES, TEXT
@@ -77,6 +81,16 @@ class _Value(QTextEdit):
         event.ignore()
 
 
+def _event_badge(phase: str) -> tuple[str, str]:
+    if phase in BLOCKED:
+        return "拦截", RED
+    if phase == "failed":
+        return "故障", "#FFB14C"
+    if phase == "done":
+        return "完成", "#53D99A"
+    return "事件", BLUE
+
+
 class _Flow(QWidget):
     """A compact state rail. The line below it records the actual transition."""
 
@@ -86,10 +100,28 @@ class _Flow(QWidget):
         super().__init__()
         self.state = State.STOPPED
         self.setFixedHeight(42)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setAccessibleName("控制权流转状态轨")
+        self.set_state(State.STOPPED, notify=False)
+
+    def set_state(self, state: State, *, notify: bool = True) -> None:
+        self.state = state
+        appearance = STATES[state]
+        index = self.stages.index(state) + 1
+        description = f"当前阶段：{appearance.label}（{appearance.short}，第 {index}/{len(self.stages)} 阶段）"
+        self.setAccessibleDescription(description)
+        self.setToolTip(description)
+        self.update()
+        if notify:
+            QAccessible.updateAccessibility(QAccessibleEvent(self, QAccessible.Event.DescriptionChanged))
 
     def paintEvent(self, event):
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if self.hasFocus():
+                p.setPen(QPen(QColor(BLUE), 1.5))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRoundedRect(QRectF(1, 2, self.width() - 2, self.height() - 4), 10, 10)
             font = p.font()
             font.setPixelSize(12)
             p.setFont(font)
@@ -118,18 +150,18 @@ class _EventDelegate(QStyledItemDelegate):
 
     def paint(self, painter, option, index):
         event = index.data(Qt.ItemDataRole.UserRole)
-        if event.phase in BLOCKED:
-            badge, colour = "拦截", RED
-        elif event.phase == "failed":
-            badge, colour = "故障", "#FFB14C"
-        elif event.phase == "done":
-            badge, colour = "完成", "#53D99A"
-        else:
-            badge, colour = "事件", BLUE
+        badge, colour = _event_badge(event.phase)
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.translate(option.rect.topLeft())
         w = option.rect.width()
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        focused = bool(option.state & QStyle.StateFlag.State_HasFocus)
+        if selected or focused:
+            highlight = QRectF(1, 1, w - 2, option.rect.height() - 8)
+            painter.setPen(QPen(QColor(BLUE), 1.5) if focused else QPen(tint(BLUE, 90), 1))
+            painter.setBrush(tint(BLUE, 28 if selected else 14))
+            painter.drawRoundedRect(highlight, 8, 8)
         painter.setPen(QColor(MUTED))
         painter.drawText(0, 14, index.data())
         area = QRectF(w - 47, 1, 46, 20)
@@ -177,6 +209,7 @@ class InspectorDrawer(QWidget):
         scroll.setWidget(body)
         body.setAutoFillBackground(False)
 
+        self._card_labels = {}
         self.gen = QLabel()
         self.gen.setStyleSheet(
             "color: #AACFFF; background: rgba(51,156,255,0.13); padding: 3px 9px; border-radius: 10px"
@@ -187,40 +220,50 @@ class InspectorDrawer(QWidget):
         self.transition = QLabel("等待工作区启动", objectName="muted")
         flow.addWidget(self.transition)
         ledger = self._card("共享状态账本")
+        self.labels = {}
         self.values = {}
         for field in (*FIELDS, "MCP URL"):
-            ledger.addWidget(QLabel(field, objectName="muted"))
-            self.values[field] = _Value()
-            ledger.addWidget(self.values[field])
+            label = QLabel(field, objectName="muted")
+            ledger.addWidget(label)
+            value = _Value()
+            bind_label(label, value)
+            self.labels[field] = label
+            self.values[field] = value
+            ledger.addWidget(value)
         self.values["MCP URL"].display(mcp_url)
 
         self._process_rows = None
         self.processes = _Value()
-        self._card("受管进程组").addWidget(self.processes)
+        self._card("受管进程组", buddy=self.processes).addWidget(self.processes)
         self.set_processes([])
         self.missing = QLabel(objectName="muted")
-        stream = self._card("实时事件", self.missing)
-        self.filter = Segment((("all", "全部"), ("blocked", "仅看拦截")))
-        self.filter.changed.connect(self._filter)
-        stream.addWidget(self.filter)
         self.events = QListWidget()
         self.events.setFixedHeight(304)
         self.events.setItemDelegate(_EventDelegate(self.events))
         self.events.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.events.setSelectionMode(QListWidget.SelectionMode.NoSelection)
+        self.events.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
+        self.events.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.events.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
         self.events.setUniformItemSizes(True)
+        stream = self._card("实时事件", self.missing, buddy=self.events)
+        self.filter = Segment((("all", "全部"), ("blocked", "仅看拦截")))
+        self.filter.changed.connect(self._filter)
+        stream.addWidget(self.filter)
         stream.addWidget(self.events)
         self.stack.addStretch()
 
-    def _card(self, name, badge=None):
+    def _card(self, name, badge=None, *, buddy=None):
         card = QFrame(objectName="card")
         self.stack.addWidget(card)
         column = QVBoxLayout(card)
         column.setContentsMargins(14, 13, 14, 13)
         column.setSpacing(6)
         header = QHBoxLayout()
-        header.addWidget(QLabel(name, objectName="heading"), 1)
+        title = QLabel(name, objectName="heading")
+        self._card_labels[name] = title
+        if buddy is not None:
+            bind_label(title, buddy)
+        header.addWidget(title, 1)
         if badge:
             header.addWidget(badge)
         column.addLayout(header)
@@ -248,8 +291,7 @@ class InspectorDrawer(QWidget):
         state = State(snapshot["state"])
         if state != self.flow.state:
             previous = self.flow.state
-            self.flow.state = state
-            self.flow.update()
+            self.flow.set_state(state)
             self.transition.setText(f"最近迁移   {STATES[previous].short}  →  {STATES[state].short}")
         self.gen.setText(f"gen {snapshot['generation']}")
         for field in FIELDS:
@@ -297,9 +339,22 @@ class InspectorDrawer(QWidget):
             self._last_seq = event.seq
             timestamp = time.time() - time.monotonic() + event.monotonic_ts
             clock = time.strftime("%H:%M:%S", time.localtime(timestamp))
+            badge, _ = _event_badge(event.phase)
+            reason = event.message or event.reason
             item = QListWidgetItem(f"{clock}   #{event.seq}   gen {event.generation}")
             item.setData(Qt.ItemDataRole.UserRole, event)
-            item.setToolTip(f"{event.event} · {event.code}\n{event.message or event.reason}")
+            item.setToolTip(f"{event.event} · {event.code}\n{reason}")
+            accessible_parts = [badge, event.event, event.code]
+            if reason:
+                accessible_parts.append(reason)
+            accessible_parts.append(f"{clock} #{event.seq} gen {event.generation}")
+            item.setData(Qt.ItemDataRole.AccessibleTextRole, " · ".join(accessible_parts))
+            item.setData(
+                Qt.ItemDataRole.AccessibleDescriptionRole,
+                f"类型 {badge}，事件 {event.event}，状态码 {event.code}"
+                + (f"，原因 {reason}" if reason else "")
+                + f"，时间 {clock}，序号 #{event.seq}，代次 gen {event.generation}",
+            )
             self.events.addItem(item)
             item.setHidden(self.filter.selected == "blocked" and event.phase not in BLOCKED)
             if self.events.count() > CAPACITY:
