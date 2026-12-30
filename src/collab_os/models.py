@@ -7,6 +7,8 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any
 
+MCP_TOKEN_ENV_VAR = "COLLAB_OS_MCP_TOKEN"
+
 
 class ControlState(str, Enum):
     """控制权状态机的五个标准状态。"""
@@ -110,6 +112,7 @@ class WorkspaceConfig:
     startup_timeout_sec: float = 10.0
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 18765
+    mcp_token_file: str | None = None
     log_path: str | None = None
 
 

@@ -1,7 +1,11 @@
 # DeepSeek Harness (dsh 0.3.0-rc.5) 原生 MCP 挂载补丁
 # 用法：
-#   1. 先启动本机控制程序：collab-os（默认监听 http://127.0.0.1:18765/mcp）
-#   2. 再启动 DSH：
+#   1. 先导出共享 Bearer 令牌（或使用 collab-os 启动时打印的 0600 令牌文件）：
+#        export COLLAB_OS_MCP_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+#      或者在 collab-os 启动后读取其输出的 0600 令牌文件：
+#        export COLLAB_OS_MCP_TOKEN="$(cat /path/to/mcp.token)"
+#   2. 启动本机控制程序：collab-os（默认监听 http://127.0.0.1:18765/mcp，强制校验 Bearer 令牌）
+#   3. 再启动 DSH：
 #        dsh web --patch ./dsh/collab_os.patch.yml
 #      或无头模式：
 #        dsh headless --patch ./dsh/collab_os.patch.yml "请先 observe 查看虚拟桌面..."
@@ -13,7 +17,8 @@
         transport: streamable-http
         serverName: collab_os
         url: http://127.0.0.1:18765/mcp
-        headers: {}
+        headers:
+          Authorization: "Bearer ${COLLAB_OS_MCP_TOKEN}"
         toolCallTimeoutMs: 30000
         closeTimeoutMs: 5000
         expandTemplates: false

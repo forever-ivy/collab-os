@@ -5,14 +5,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import signal
 import sys
+import tempfile
 import threading
 import time
 
 from collab_os.arbiter import ControlArbiter
 from collab_os.executor import GuardedX11Executor
-from collab_os.mcp_server import CollabMcpServer
+from collab_os.mcp_server import MCP_TOKEN_ENV_VAR, CollabMcpServer
 from collab_os.models import ControlState, ErrorCode, WorkspaceConfig
 from collab_os.workspace import WorkspaceError, WorkspaceHandle, WorkspaceManager
 
@@ -132,6 +134,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="collab-os",
         description="Linux 虚拟桌面人机协同与控制权管理系统",
+        allow_abbrev=False,
     )
     p.add_argument("--app", choices=["mousepad", "firefox"], default="mousepad", help="工作区默认应用")
     p.add_argument("--url", default="https://excel.cloud.microsoft", help="Firefox 预设打开的网址")
@@ -139,6 +142,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--height", type=int, default=680, help="虚拟桌面高度")
     p.add_argument("--display-start", type=int, default=99, help="虚拟显示起始编号")
     p.add_argument("--mcp-port", type=int, default=18765, help="本机回环 MCP 服务端口")
+    p.add_argument(
+        "--mcp-token-file",
+        default=None,
+        help="MCP Bearer 令牌文件路径（权限须为 0600；不存在时自动生成写入，避免通过命令行参数传递明文密钥）",
+    )
     p.add_argument("--log-path", default=None, help="JSONL 审计日志写入路径")
     p.add_argument("--headless", action="store_true", help="无控制窗模式（仅启动工作区与本机 MCP 服务）")
     p.add_argument("--self-test", action="store_true", help="运行打包移动目录自检并退出")
@@ -158,6 +166,7 @@ def main(argv: list[str] | None = None) -> int:
         display_start=args.display_start,
         mcp_host="127.0.0.1",
         mcp_port=args.mcp_port,
+        mcp_token_file=args.mcp_token_file,
         log_path=args.log_path,
     )
 
@@ -176,9 +185,41 @@ def main(argv: list[str] | None = None) -> int:
     arbiter.set_handback_reset_ime_callback(wm.reset_input_method_for_agent)
     wm._on_xephyr_exit = arbiter.emergency_stop
 
-    mcp_server = CollabMcpServer(arbiter, host=config.mcp_host, port=config.mcp_port)
-    mcp_server.start()
+    ephemeral_token_dir: str | None = None
+    token_file_path: str | None = config.mcp_token_file
+    if token_file_path is None and MCP_TOKEN_ENV_VAR not in os.environ:
+        xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
+        base_dir = (
+            xdg_runtime
+            if xdg_runtime and os.path.isdir(xdg_runtime) and os.access(xdg_runtime, os.W_OK | os.X_OK)
+            else tempfile.gettempdir()
+        )
+        ephemeral_token_dir = tempfile.mkdtemp(prefix="collab_os_mcp_", dir=base_dir)
+        if os.name == "posix":
+            os.chmod(ephemeral_token_dir, 0o700)
+        token_file_path = os.path.join(ephemeral_token_dir, "mcp.token")
+
+    mcp_server: CollabMcpServer | None = None
+    try:
+        mcp_server = CollabMcpServer(
+            arbiter,
+            host=config.mcp_host,
+            port=config.mcp_port,
+            token_file=token_file_path,
+        )
+        mcp_server.start()
+    except BaseException:
+        if mcp_server is not None:
+            mcp_server.stop()
+        if ephemeral_token_dir is not None:
+            shutil.rmtree(ephemeral_token_dir, ignore_errors=True)
+        raise
+
     print(f"[collab-os] 本机 MCP 服务已启动: {mcp_server.endpoint_url}", flush=True)
+    if token_file_path is not None:
+        print(f"[collab-os] MCP 认证令牌文件 (0600): {token_file_path}", flush=True)
+    else:
+        print(f"[collab-os] MCP 认证已启用（令牌来源: 环境变量 {MCP_TOKEN_ENV_VAR}）", flush=True)
 
     shutdown_event = threading.Event() if not args.headless and args.ui == "codex" else None
 
@@ -245,6 +286,8 @@ def main(argv: list[str] | None = None) -> int:
             arbiter.emergency_stop("process_exit")
         finally:
             mcp_server.stop()
+            if ephemeral_token_dir is not None:
+                shutil.rmtree(ephemeral_token_dir, ignore_errors=True)
             signal.signal(signal.SIGINT, previous_int)
             signal.signal(signal.SIGTERM, previous_term)
 

@@ -4,15 +4,148 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
+import os
+import secrets
+import stat
+import tempfile
 import threading
+from pathlib import Path
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ImageContent, TextContent
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .arbiter import ControlArbiter
+from .models import MCP_TOKEN_ENV_VAR
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def generate_mcp_token() -> str:
+    """生成 256-bit 随机 URL-safe Bearer 令牌。"""
+    return secrets.token_urlsafe(32)
+
+
+def _validate_token(token: str) -> str:
+    """Fail-closed 校验令牌：禁止空串、空白或控制字符。"""
+    if not isinstance(token, str) or not token:
+        raise ValueError("MCP Bearer 令牌不能为空")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in token):
+        raise ValueError("MCP Bearer 令牌不能包含空白或控制字符")
+    return token
+
+
+def load_token_file(path: str | os.PathLike[str]) -> str:
+    """从仅属主可读（0600）的常规文件读取并校验 MCP Bearer 令牌。"""
+    token_path = Path(path)
+    st = os.lstat(token_path)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"MCP 令牌路径必须是常规文件（禁止符号链接或目录）: {token_path}")
+    if os.name == "posix":
+        mode = stat.S_IMODE(st.st_mode)
+        if mode & 0o077:
+            raise ValueError(
+                f"MCP 令牌文件权限过于宽松（{oct(mode)}），必须为仅属主可访问（如 0600）: {token_path}"
+            )
+    raw = token_path.read_text(encoding="utf-8").strip()
+    return _validate_token(raw)
+
+
+def write_token_file(path: str | os.PathLike[str], token: str) -> Path:
+    """以 0600 权限原子写入 MCP Bearer 令牌文件。"""
+    validated = _validate_token(token)
+    token_path = Path(path)
+    if token_path.is_symlink():
+        raise ValueError(f"禁止向符号链接写入 MCP 令牌: {token_path}")
+    parent = token_path.parent
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".mcp_token_", dir=str(parent))
+    tmp_path = Path(tmp_name)
+    try:
+        if os.name == "posix":
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(validated + "\n")
+        os.replace(tmp_path, token_path)
+        if os.name == "posix":
+            os.chmod(token_path, 0o600)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return token_path
+
+
+def resolve_mcp_token(
+    *,
+    auth_token: str | None = None,
+    token_file: str | os.PathLike[str] | None = None,
+) -> tuple[str, Path | None]:
+    """按显式令牌 > 令牌文件 > 环境变量 > 随机生成的顺序解析令牌（Fail-Closed）。"""
+    if auth_token is not None and token_file is not None:
+        raise ValueError("不能同时指定 auth_token 与 token_file")
+    if auth_token is not None:
+        return _validate_token(auth_token), None
+
+    if token_file is not None:
+        path = Path(token_file)
+        if path.exists() or path.is_symlink():
+            return load_token_file(path), path
+        if MCP_TOKEN_ENV_VAR in os.environ:
+            token = _validate_token(os.environ[MCP_TOKEN_ENV_VAR])
+        else:
+            token = generate_mcp_token()
+        return token, write_token_file(path, token)
+
+    if MCP_TOKEN_ENV_VAR in os.environ:
+        return _validate_token(os.environ[MCP_TOKEN_ENV_VAR]), None
+
+    return generate_mcp_token(), None
+
+
+class _BearerAuthMiddleware:
+    """Fail-Closed ASGI 鉴权中间件：使用常量时间比对校验所有 HTTP 请求的 Bearer 令牌。"""
+
+    def __init__(self, app: ASGIApp, expected_token: str) -> None:
+        validated = _validate_token(expected_token)
+        self._app = app
+        self._expected_token_bytes = validated.encode("utf-8")
+
+    def _is_authorized(self, scope: Scope) -> bool:
+        auth_headers = [
+            value for name, value in scope.get("headers", ()) if name.lower() == b"authorization"
+        ]
+        if len(auth_headers) != 1:
+            return False
+        try:
+            header_text = auth_headers[0].decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        parts = header_text.split(" ")
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1]:
+            return False
+        return hmac.compare_digest(parts[1].encode("utf-8"), self._expected_token_bytes)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan":
+            await self._app(scope, receive, send)
+            return
+        if scope["type"] != "http":
+            return
+        if not self._is_authorized(scope):
+            response = JSONResponse(
+                {"error": "unauthorized", "message": "Missing or invalid Bearer token"},
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+            await response(scope, receive, send)
+            return
+        await self._app(scope, receive, send)
 
 
 def build_mcp_server(arbiter: ControlArbiter) -> MCPServer:
@@ -89,11 +222,25 @@ def build_mcp_server(arbiter: ControlArbiter) -> MCPServer:
 class CollabMcpServer:
     """在独立后台线程运行本机回环 Streamable HTTP MCP 服务，生命周期与 Tkinter 控制窗解耦。"""
 
-    def __init__(self, arbiter: ControlArbiter, *, host: str = "127.0.0.1", port: int = 18765) -> None:
+    def __init__(
+        self,
+        arbiter: ControlArbiter,
+        *,
+        host: str = "127.0.0.1",
+        port: int = 18765,
+        auth_token: str | None = None,
+        token_file: str | os.PathLike[str] | None = None,
+    ) -> None:
         if host not in _LOOPBACK_HOSTS:
             raise ValueError(f"出于安全隔离要求，MCP 服务仅允许绑定本机回环地址，禁止绑定 {host!r}")
+        resolved_token, resolved_token_file = resolve_mcp_token(
+            auth_token=auth_token,
+            token_file=token_file,
+        )
         self.host = host
         self.port = port
+        self._auth_token = resolved_token
+        self._token_file = resolved_token_file
         self._arbiter = arbiter
         self._mcp = build_mcp_server(arbiter)
         self._server: uvicorn.Server | None = None
@@ -105,17 +252,26 @@ class CollabMcpServer:
     def endpoint_url(self) -> str:
         return f"http://{self.host}:{self.port}/mcp"
 
+    @property
+    def auth_token(self) -> str:
+        return self._auth_token
+
+    @property
+    def token_file(self) -> Path | None:
+        return self._token_file
+
     def start(self, timeout_sec: float = 5.0) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
         self._started.clear()
         self._start_error = None
 
-        asgi_app = self._mcp.streamable_http_app(
+        raw_app = self._mcp.streamable_http_app(
             streamable_http_path="/mcp",
             stateless_http=False,
             host=self.host,
         )
+        asgi_app = _BearerAuthMiddleware(raw_app, self._auth_token)
         uv_config = uvicorn.Config(
             app=asgi_app,
             host=self.host,

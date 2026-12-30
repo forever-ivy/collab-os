@@ -187,3 +187,41 @@ def test_failed_standalone_start_revokes_its_launch_token(services):
         app._start_standalone(services.manager, arbiter)
     assert not arbiter.bind_launch_workspace(1, "late")
     services.manager.stop_all.assert_not_called()
+
+
+def test_cli_does_not_accept_raw_mcp_token_flag():
+    parser = app.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--mcp-token", "secret-in-argv"])
+
+
+def test_cli_token_file_env_and_ephemeral_cleanup(monkeypatch, services, capsys, tmp_path):
+    from pathlib import Path
+
+    def stop(_seconds):
+        services.manager._on_xephyr_exit("xephyr_exited")
+
+    monkeypatch.setattr(app.time, "sleep", stop)
+
+    # 1. 指定 --mcp-token-file 时透传给 CollabMcpServer 且不删除用户文件
+    explicit_file = tmp_path / "user.token"
+    assert app.main(["--headless", "--mcp-token-file", str(explicit_file)]) == 0
+    assert services.server_cls.call_args.kwargs["token_file"] == str(explicit_file)
+    out = capsys.readouterr().out
+    assert str(explicit_file) in out
+
+    # 2. 通过环境变量提供令牌时不创建临时目录且绝不在输出中打印明文令牌
+    secret_val = "super-secret-env-token-999"
+    monkeypatch.setenv("COLLAB_OS_MCP_TOKEN", secret_val)
+    assert app.main(["--headless"]) == 0
+    assert services.server_cls.call_args.kwargs["token_file"] is None
+    out = capsys.readouterr().out
+    assert "COLLAB_OS_MCP_TOKEN" in out
+    assert secret_val not in out
+
+    # 3. 均未指定时自动生成临时 0700 目录与 mcp.token 路径，退出后自动清理
+    monkeypatch.delenv("COLLAB_OS_MCP_TOKEN", raising=False)
+    assert app.main(["--headless"]) == 0
+    ephemeral_token_file = Path(services.server_cls.call_args.kwargs["token_file"])
+    assert ephemeral_token_file.name == "mcp.token"
+    assert not ephemeral_token_file.parent.exists()

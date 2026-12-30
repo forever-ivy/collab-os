@@ -616,3 +616,17 @@ def test_retry_after_residual_still_unlinks_stale_x11_lock_and_socket(monkeypatc
     assert second["cleanup_ok"] is True
     assert set(unlinked) == {"/tmp/.X142-lock", "/tmp/.X11-unix/X142"}
     assert manager.has_pending_cleanup() is False
+
+
+def test_workspace_child_env_strips_mcp_token(desktop, monkeypatch):
+    monkeypatch.setenv("COLLAB_OS_MCP_TOKEN", "host-secret-mcp-token")
+    handle = desktop.wm.start_workspace(parent_xid=42)
+    executor_env = GuardedX11Executor(handle.display_str, handle.xauth_path)._ws_env()
+    ws_env = desktop.wm._build_workspace_env(handle.display_str, handle.xauth_path, handle.runtime_dir)
+    assert "COLLAB_OS_MCP_TOKEN" not in ws_env
+    assert "COLLAB_OS_MCP_TOKEN" not in executor_env
+    for item in desktop.spawned.values():
+        assert "COLLAB_OS_MCP_TOKEN" not in item.env
+    for _, env in desktop.probes:
+        assert "COLLAB_OS_MCP_TOKEN" not in env
+    assert os.environ["COLLAB_OS_MCP_TOKEN"] == "host-secret-mcp-token"
