@@ -808,3 +808,197 @@ def test_retry_cleanup_deadline_concurrency_and_failure_snapshot():
             assert not arbiter.retry_cleanup().ok
         finally:
             resume.set()
+
+
+def test_bounded_call_reuses_steady_state_worker_without_spawning_per_call(monkeypatch):
+    from collab_os import executor as ex_mod
+
+    with ex_mod._WORKER_POOL_LOCK:
+        stale = list(ex_mod._IDLE_WORKERS)
+        ex_mod._IDLE_WORKERS.clear()
+    for worker in stale:
+        worker.retire()
+
+    orig_thread = threading.Thread
+    spawns = 0
+
+    def counting_thread(*args, **kwargs):
+        nonlocal spawns
+        spawns += 1
+        return orig_thread(*args, **kwargs)
+
+    monkeypatch.setattr(threading, "Thread", counting_thread)
+    for i in range(500):
+        assert ex_mod._bounded_call(lambda v=i: v, 1.0) == i
+    assert spawns == 1
+
+
+def test_bounded_call_timeout_retires_hung_worker_without_blocking_followup(monkeypatch, tmp_path):
+    from Xlib.ext import xtest
+    from collab_os.executor import _bounded_call
+
+    started = threading.Event()
+    release_hung = threading.Event()
+    hung_thread_id: list[int] = []
+
+    def hung_op():
+        hung_thread_id.append(threading.get_ident())
+        started.set()
+        release_hung.wait(2.0)
+
+    executor = GuardedX11Executor(":99", str(tmp_path))
+    display = executor._dpy = Mock()
+    display.keysym_to_keycode.return_value = 50
+    display.query_keymap.return_value = bytes(32)
+    monkeypatch.setattr(xtest, "fake_input", lambda *args, **kwargs: None)
+
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError):
+            _bounded_call(hung_op, 0.05)
+        assert time.monotonic() - t0 < 0.35
+        assert started.wait(0.5)
+
+        followup_t0 = time.monotonic()
+        followup_tid = _bounded_call(threading.get_ident, 0.5)
+        assert followup_tid != hung_thread_id[0]
+        executor.release_all_keys(timeout_sec=0.5)
+        executor.close(timeout_sec=0.5)
+        assert time.monotonic() - followup_t0 < 0.35
+        display.close.assert_called_once()
+    finally:
+        release_hung.set()
+
+
+def test_x11_clean_click_and_press_teardown_fast_path_skips_redundant_x11_io(monkeypatch, tmp_path):
+    from Xlib.ext import xtest
+
+    executor = GuardedX11Executor(":99", str(tmp_path))
+    display = executor._dpy = Mock()
+    display.keysym_to_keycode.side_effect = [50, 62, 37, 105, 64, 108, 133, 134]
+    display.query_keymap.return_value = bytes(32)
+    fake_events: list[tuple[object, object]] = []
+    monkeypatch.setattr(xtest, "fake_input", lambda dpy, kind, detail: fake_events.append((kind, detail)))
+    monkeypatch.setattr(executor, "capture", lambda: (b"png", 64, 48))
+    monkeypatch.setattr(executor, "run_click", lambda x, y: None)
+    monkeypatch.setattr(executor, "run_press", lambda key: None)
+
+    # Warmup modifier keycode cache via a strict release
+    executor.release_all_keys(strict=True)
+    assert display.keysym_to_keycode.call_count == 8
+
+    arbiter = ControlArbiter()
+    assert arbiter.attach_workspace("ws-x11-fast", executor, display_str=":99").ok
+
+    for action in ("click", "press"):
+        obs = _view(arbiter)
+        display.reset_mock()
+        display.query_keymap.return_value = bytes(32)
+        fake_events.clear()
+        if action == "click":
+            resp = arbiter.click(obs.view_id, 10, 12, generation=obs.generation)
+        else:
+            resp = arbiter.press(obs.view_id, "Enter", generation=obs.generation)
+        assert resp.ok
+        assert display.query_keymap.call_count == 1
+        assert display.keysym_to_keycode.call_count == 0
+        assert fake_events == []
+        assert display.sync.call_count == 0
+
+
+def test_x11_teardown_falls_back_to_full_release_on_pressed_key_type_text_error_and_strict(monkeypatch, tmp_path):
+    from Xlib import X
+    from Xlib.ext import xtest
+
+    modifier_codes = (37, 50, 62, 64, 105, 108, 133, 134)
+    executor = GuardedX11Executor(":99", str(tmp_path))
+    display = executor._dpy = Mock()
+    display.keysym_to_keycode.side_effect = [50, 62, 37, 105, 64, 108, 133, 134]
+    fake_events: list[tuple[int, int]] = []
+    monkeypatch.setattr(xtest, "fake_input", lambda dpy, kind, detail: fake_events.append((kind, detail)))
+    monkeypatch.setattr(executor, "capture", lambda: (b"png", 64, 48))
+    monkeypatch.setattr(executor, "run_click", lambda x, y: None)
+    monkeypatch.setattr(executor, "run_type_text", lambda text: None)
+
+    arbiter = ControlArbiter()
+    assert arbiter.attach_workspace("ws-x11-fallback", executor, display_str=":99").ok
+
+    # 1. Clean click with a pressed key in query_keymap falls back to full release + verification
+    obs = _view(arbiter)
+    pressed = bytearray(32)
+    pressed[38 // 8] |= 1 << (38 % 8)
+    display.query_keymap.side_effect = [pressed, bytes(32)]
+    assert arbiter.click(obs.view_id, 5, 5, generation=obs.generation).ok
+    expected_keys = sorted(set(modifier_codes) | {38})
+    assert fake_events == [(X.KeyRelease, k) for k in expected_keys] + [(X.ButtonRelease, b) for b in (1, 2, 3)]
+    assert display.keysym_to_keycode.call_count == 8
+    assert display.query_keymap.call_count == 2
+    assert display.sync.call_count == 1
+
+    # 2. type_text always runs strict full release using cached modifiers (0 new keysym lookups)
+    obs = _view(arbiter)
+    display.reset_mock()
+    display.query_keymap.side_effect = [bytes(32), bytes(32)]
+    fake_events.clear()
+    assert arbiter.type_text(obs.view_id, "hi", generation=obs.generation).ok
+    assert fake_events == [(X.KeyRelease, k) for k in modifier_codes] + [(X.ButtonRelease, b) for b in (1, 2, 3)]
+    assert display.keysym_to_keycode.call_count == 0
+    assert display.query_keymap.call_count == 2
+    assert display.sync.call_count == 1
+
+    # 3. Failed click action falls back to strict full release
+    obs = _view(arbiter)
+    monkeypatch.setattr(executor, "run_click", Mock(side_effect=RuntimeError("boom")))
+    display.reset_mock()
+    display.query_keymap.side_effect = [bytes(32), bytes(32)]
+    fake_events.clear()
+    resp = arbiter.click(obs.view_id, 5, 5, generation=obs.generation)
+    assert not resp.ok and resp.code == ErrorCode.INTERNAL_ERROR
+    assert fake_events == [(X.KeyRelease, k) for k in modifier_codes] + [(X.ButtonRelease, b) for b in (1, 2, 3)]
+    assert display.keysym_to_keycode.call_count == 0
+    assert display.query_keymap.call_count == 2
+    assert display.sync.call_count == 1
+
+    # 4. Direct strict=True and handoff takeover run strict full release
+    display.reset_mock()
+    display.query_keymap.side_effect = [bytes(32), bytes(32)]
+    fake_events.clear()
+    assert arbiter.request_takeover("strict_check").ok
+    assert fake_events == [(X.KeyRelease, k) for k in modifier_codes] + [(X.ButtonRelease, b) for b in (1, 2, 3)]
+    assert display.keysym_to_keycode.call_count == 0
+    assert display.query_keymap.call_count == 2
+    assert display.sync.call_count == 1
+
+    # 5. _drop_display clears modifier keycode cache so a new Display resolves fresh keycodes
+    executor._drop_display()
+    new_display = executor._dpy = Mock()
+    new_display.keysym_to_keycode.return_value = 77
+    new_display.query_keymap.side_effect = [bytes(32), bytes(32)]
+    fake_events.clear()
+    executor.release_all_keys()
+    assert new_display.keysym_to_keycode.call_count == 8
+    assert fake_events == [(X.KeyRelease, 77)] + [(X.ButtonRelease, b) for b in (1, 2, 3)]
+
+
+def test_executor_io_caches_signature_lookup(monkeypatch):
+    import inspect
+    from collab_os import executor as ex_mod
+
+    ex_mod._callable_io_flags.cache_clear()
+    orig_sig = inspect.signature
+    sig_calls = 0
+
+    def counting_sig(obj, *args, **kwargs):
+        nonlocal sig_calls
+        sig_calls += 1
+        return orig_sig(obj, *args, **kwargs)
+
+    monkeypatch.setattr(inspect, "signature", counting_sig)
+    ex1 = FakeExecutor()
+    ex2 = FakeExecutor()
+    for _ in range(10):
+        ex_mod._executor_io(ex1.release_all_keys, 0.5, strict=False)
+        ex_mod._executor_io(ex2.release_all_keys, 0.5, strict=True)
+    assert sig_calls == 1
+    assert ex1.release_calls == 10 and ex2.release_calls == 10
+

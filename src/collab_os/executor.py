@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import io
 import os
+import queue
 import shutil
 import signal
 import socket
@@ -12,7 +14,6 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import Future
 from typing import Any, Protocol
 
 from PIL import Image
@@ -65,21 +66,93 @@ def _pressed_keys(keymap: list[int]) -> set[int]:
     return {code for code in range(8, 256) if keymap[code // 8] & (1 << (code % 8))}
 
 
+_IDLE_WORKER_LIMIT = 4
+_WORKER_POOL_LOCK = threading.Lock()
+_IDLE_WORKERS: list[_BoundedWorker] = []
+
+
+class _BoundedWorker:
+    """可复用的守护工作线程；调用超时时立即退役，不阻塞后续急停或关流。"""
+
+    def __init__(self) -> None:
+        self._inbox: queue.SimpleQueue[Callable[[], Any] | None] = queue.SimpleQueue()
+        self._outbox: queue.SimpleQueue[tuple[bool, Any]] = queue.SimpleQueue()
+        self._retired = False
+        self._thread = threading.Thread(target=self._loop, name="workspace-io", daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._retired:
+            call = self._inbox.get()
+            if call is None:
+                return
+            try:
+                value = call()
+            except Exception as exc:  # noqa: BLE001 - 原样传回调用线程
+                self._outbox.put((False, exc))
+            except BaseException as exc:
+                self._retired = True
+                self._outbox.put((False, exc))
+                return
+            else:
+                self._outbox.put((True, value))
+
+    def retire(self) -> None:
+        self._retired = True
+        self._inbox.put(None)
+
+    def run(self, call: Callable[[], Any], timeout: float) -> Any:
+        self._inbox.put(call)
+        try:
+            ok, value = self._outbox.get(timeout=timeout)
+        except queue.Empty:
+            self.retire()
+            raise TimeoutError("工作区操作已超时") from None
+        except BaseException:
+            self.retire()
+            raise
+        if ok:
+            return value
+        raise value
+
+
+def _acquire_worker() -> _BoundedWorker:
+    with _WORKER_POOL_LOCK:
+        while _IDLE_WORKERS:
+            worker = _IDLE_WORKERS.pop()
+            if worker._thread.is_alive() and not worker._retired:
+                return worker
+    return _BoundedWorker()
+
+
+def _release_worker(worker: _BoundedWorker) -> None:
+    if worker._retired or not worker._thread.is_alive():
+        return
+    retire = False
+    with _WORKER_POOL_LOCK:
+        if len(_IDLE_WORKERS) < _IDLE_WORKER_LIMIT:
+            _IDLE_WORKERS.append(worker)
+        else:
+            retire = True
+    if retire:
+        worker.retire()
+
+
 def _bounded_call(call: Callable[[], Any], timeout: float) -> Any:
-    """限制调用者等待的总时长，超时后允许急停线程独立回收进程组。"""
-    deadline = time.monotonic() + timeout
+    """限制调用者等待的总时长，超时后退役阻塞线程，允许急停线程独立回收进程组。"""
     if timeout <= 0:
         raise TimeoutError("工作区操作已超时")
-    result = Future()
-
-    def run() -> None:
-        try:
-            result.set_result(call())
-        except Exception as exc:  # noqa: BLE001 - 原样传回调用线程
-            result.set_exception(exc)
-
-    threading.Thread(target=run, name="workspace-io", daemon=True).start()
-    return result.result(timeout=max(0.0, deadline - time.monotonic()))
+    deadline = time.monotonic() + timeout
+    worker = _acquire_worker()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        _release_worker(worker)
+        raise TimeoutError("工作区操作已超时")
+    try:
+        return worker.run(call, remaining)
+    finally:
+        if not worker._retired and worker._thread.is_alive():
+            _release_worker(worker)
 
 
 class GuardedX11Executor:
@@ -101,6 +174,8 @@ class GuardedX11Executor:
         self._io_lock = threading.Lock()
         self._closed = False
         self._dpy = None
+        self._modifier_keycodes: tuple[int, ...] | None = None
+        self._modifier_keycodes_dpy: Any = None
 
     def _ws_env(self) -> dict[str, str]:
         env = {
@@ -151,6 +226,25 @@ class GuardedX11Executor:
                 pass  # X11 已断开
             finally:
                 self._dpy = None
+                self._modifier_keycodes = None
+                self._modifier_keycodes_dpy = None
+        else:
+            self._modifier_keycodes = None
+            self._modifier_keycodes_dpy = None
+
+    def _resolve_modifier_keycodes(self, dpy: Any) -> tuple[int, ...]:
+        if self._modifier_keycodes is not None and self._modifier_keycodes_dpy is dpy:
+            return self._modifier_keycodes
+        from Xlib import XK
+
+        codes: list[int] = []
+        for name in _MODIFIER_KEYSYMS:
+            code = dpy.keysym_to_keycode(XK.string_to_keysym(name))
+            if code and 8 <= code <= 255:
+                codes.append(code)
+        self._modifier_keycodes = tuple(dict.fromkeys(codes))
+        self._modifier_keycodes_dpy = dpy
+        return self._modifier_keycodes
 
     def capture(self) -> tuple[bytes, int, int]:
         """直接从工作区 X11 根窗口读取 ZPixmap 并编码为 PNG。"""
@@ -311,21 +405,20 @@ class GuardedX11Executor:
         # 锁和 Xlib 请求共用一个截止时间。超时时由原线程持锁直到 I/O 真正退出。
         _bounded_call(run, timeout)
 
-    def release_all_keys(self, *, timeout_sec: float | None = None) -> None:
+    def release_all_keys(self, *, timeout_sec: float | None = None, strict: bool = True) -> None:
         """同步释放所有按下的键及鼠标按钮。交接方必须能区分成功和显示故障。"""
-        self._locked_io(self._release_keys_locked, timeout_sec)
+        self._locked_io(lambda: self._release_keys_locked(strict=strict), timeout_sec)
 
-    def _release_keys_locked(self) -> None:
+    def _release_keys_locked(self, *, strict: bool = True) -> None:
         try:
-            from Xlib import XK, X
-            from Xlib.ext import xtest
-
             dpy = self._ensure_display()
             keys = _pressed_keys(dpy.query_keymap())
-            for name in _MODIFIER_KEYSYMS:
-                code = dpy.keysym_to_keycode(XK.string_to_keysym(name))
-                if code and 8 <= code <= 255:
-                    keys.add(code)
+            if not strict and not keys:
+                return
+            from Xlib import X
+            from Xlib.ext import xtest
+
+            keys.update(self._resolve_modifier_keycodes(dpy))
             for code in sorted(keys):
                 xtest.fake_input(dpy, X.KeyRelease, detail=code)
             for btn in (1, 2, 3):
@@ -352,15 +445,44 @@ class GuardedX11Executor:
         self._locked_io(self._drop_display, timeout_sec)
 
 
-def _executor_io(method: Callable[..., None], timeout: float) -> None:
+@functools.lru_cache(maxsize=256)
+def _callable_io_flags(target: Any) -> tuple[bool, bool]:
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return (False, False)
+    return ("timeout_sec" in params, "strict" in params)
+
+
+def _executor_io(method: Callable[..., None], timeout: float, *, strict: bool | None = None) -> None:
     """原生 X11 方法自行限时。兼容无参旧接口，并限制不遵守 timeout 的第三方实现。"""
-    if getattr(method, "__func__", None) in (GuardedX11Executor.release_all_keys, GuardedX11Executor.close):
+    func = getattr(method, "__func__", None)
+    if func is GuardedX11Executor.release_all_keys:
+        if strict is None:
+            method(timeout_sec=timeout)
+        else:
+            method(timeout_sec=timeout, strict=strict)
+        return
+    if func is GuardedX11Executor.close:
         method(timeout_sec=timeout)
         return
 
+    target = func if func is not None else method
+    try:
+        accepts_timeout, accepts_strict = _callable_io_flags(target)
+    except TypeError:
+        params = inspect.signature(method).parameters
+        accepts_timeout = "timeout_sec" in params
+        accepts_strict = "strict" in params
+
     def invoke() -> None:
-        if "timeout_sec" in inspect.signature(method).parameters:
-            method(timeout_sec=timeout)
+        if accepts_timeout or (strict is not None and accepts_strict):
+            kwargs: dict[str, Any] = {}
+            if accepts_timeout:
+                kwargs["timeout_sec"] = timeout
+            if strict is not None and accepts_strict:
+                kwargs["strict"] = strict
+            method(**kwargs)
         else:
             method()
 
