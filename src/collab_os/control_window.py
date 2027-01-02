@@ -248,7 +248,12 @@ class ControlWindow:
 
         def _do_start() -> None:
             handle = self.wm.start_workspace(app_preset=preset, app_url=self.config.app_url)
-            executor = GuardedX11Executor(handle.display_str, handle.xauth_path)
+            draw_ruler = getattr(self.config, "observe_ruler", False) is True
+            executor = (
+                GuardedX11Executor(handle.display_str, handle.xauth_path, draw_ruler=True)
+                if draw_ruler
+                else GuardedX11Executor(handle.display_str, handle.xauth_path)
+            )
             resp = self.arbiter.attach_workspace(
                 handle.workspace_id,
                 executor,
