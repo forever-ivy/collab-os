@@ -741,6 +741,7 @@ class ControlArbiter:
         assert executor is not None
         # 授权审计与短动作均在锁外执行，写盘异常也必须释放在途槽。
         exec_error: tuple[ErrorCode, str] | None = None
+        action_ok = False
         try:
             self._emit_event(
                 event=f"{op_name}_authorized",
@@ -752,13 +753,15 @@ class ControlArbiter:
                 detail=f"op_id={op_id} {detail}",
             )
             runner(executor)
+            action_ok = True
         except DisplayUnavailableError as exc:
             exec_error = (ErrorCode.DISPLAY_UNAVAILABLE, str(exc))
         except Exception as exc:  # noqa: BLE001 - 执行器故障统一转为工具响应
             exec_error = (ErrorCode.INTERNAL_ERROR, f"执行 {op_name} 异常: {exc}")
         finally:
             try:
-                _executor_io(executor.release_all_keys, _STOP_IO_TIMEOUT)
+                strict_release = (not action_ok) or op_name not in ("click", "press")
+                _executor_io(executor.release_all_keys, _STOP_IO_TIMEOUT, strict=strict_release)
             except Exception as exc:  # noqa: BLE001 - 任何执行器错误都必须继续清槽并唤醒等待者
                 logging.getLogger(__name__).warning("动作收尾释键失败：%s", exc)
             with self._cond:
