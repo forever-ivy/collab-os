@@ -225,3 +225,30 @@ def test_cli_token_file_env_and_ephemeral_cleanup(monkeypatch, services, capsys,
     ephemeral_token_file = Path(services.server_cls.call_args.kwargs["token_file"])
     assert ephemeral_token_file.name == "mcp.token"
     assert not ephemeral_token_file.parent.exists()
+
+
+def test_ruler_flag_propagates_to_headless_executor_and_config(monkeypatch, services):
+    _forbid_ui(monkeypatch, "collab_os.ui", "collab_os.control_window", "PySide6", "shiboken6")
+
+    def stop(_seconds):
+        services.manager._on_xephyr_exit("xephyr_exited")
+
+    monkeypatch.setattr(app.time, "sleep", stop)
+    assert app.main(["--headless", "--ruler"]) == 0
+    assert app.WorkspaceManager.call_args.kwargs["config"].observe_ruler is True
+    app.GuardedX11Executor.assert_called_once_with(":99", "/test/Xauthority", draw_ruler=True)
+
+
+def test_ruler_flag_propagates_to_codex_config(monkeypatch, services):
+    _forbid_ui(monkeypatch, "collab_os.control_window")
+    module = ModuleType("collab_os.ui.codex_window")
+    seen = {}
+
+    def run(*, config, **kwargs):
+        seen["observe_ruler"] = config.observe_ruler
+        return 0
+
+    module.run_codex_ui = run
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    assert app.main(["--ui", "codex", "--ruler"]) == 0
+    assert seen["observe_ruler"] is True

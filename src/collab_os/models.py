@@ -114,6 +114,7 @@ class WorkspaceConfig:
     mcp_port: int = 18765
     mcp_token_file: str | None = None
     log_path: str | None = None
+    observe_ruler: bool = False
 
 
 @dataclass(slots=True)

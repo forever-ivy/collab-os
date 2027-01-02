@@ -15,7 +15,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from typing import Any, Protocol
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 from .models import normalize_key
 from .workspace import _system_process_env
@@ -44,6 +44,87 @@ class DesktopExecutor(Protocol):
 # 模块级锁：仅在 python-xlib 握手读取 XAUTHORITY 的微秒级窗口内保护环境变量，绝不外泄给主桌面。
 _XAUTH_ENV_LOCK = threading.Lock()
 _IO_TIMEOUT_SEC = 0.35
+_PNG_COMPRESS_LEVEL = 1
+_RULER_STEP = 100
+_RULER_MINOR_STEP = 50
+_RULER_GRID_RGBA = (220, 38, 38, 48)
+_RULER_CROSS_RGBA = (220, 38, 38, 120)
+_RULER_TICK_RGBA = (220, 38, 38, 220)
+_RULER_MINOR_TICK_RGBA = (220, 38, 38, 150)
+_RULER_BADGE_RGBA = (15, 23, 42, 195)
+_RULER_TEXT_RGBA = (255, 255, 255, 255)
+
+
+def _encode_png_fast(img: Image.Image) -> bytes:
+    """使用低压缩等级（compress_level=1）快速编码标准 PNG，降低 ARM64 截屏耗时。"""
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", compress_level=_PNG_COMPRESS_LEVEL, optimize=False)
+    return buf.getvalue()
+
+
+def _draw_coordinate_ruler(
+    img: Image.Image,
+    *,
+    step: int = _RULER_STEP,
+    minor_step: int = _RULER_MINOR_STEP,
+    in_place: bool = False,
+) -> Image.Image:
+    """在 observe 截图副本上叠加 100px 轻量坐标标尺与淡参考网格，不改变图像分辨率与像素映射。"""
+    target = img if in_place else img.copy()
+    width, height = target.size
+    if width <= 0 or height <= 0 or step <= 0:
+        return target
+
+    draw = ImageDraw.Draw(target, "RGBA")
+    font = ImageFont.load_default()
+
+    # 1. 极淡 100px 辅助网格线（~19% 不透明度），不遮挡文字且方便中心区域控件估坐标
+    for x in range(step, width, step):
+        draw.line([(x, 0), (x, height - 1)], fill=_RULER_GRID_RGBA, width=1)
+    for y in range(step, height, step):
+        draw.line([(0, y), (width - 1, y)], fill=_RULER_GRID_RGBA, width=1)
+
+    # 2. 100px 交点微十字锚点（±3px）
+    for x in range(step, width, step):
+        for y in range(step, height, step):
+            draw.line([(max(0, x - 3), y), (min(width - 1, x + 3), y)], fill=_RULER_CROSS_RGBA, width=1)
+            draw.line([(x, max(0, y - 3)), (x, min(height - 1, y + 3))], fill=_RULER_CROSS_RGBA, width=1)
+
+    # 3. 边缘 50px 次刻度线
+    if minor_step > 0:
+        for x in range(minor_step, width, minor_step):
+            if x % step != 0:
+                draw.line([(x, 0), (x, min(6, height - 1))], fill=_RULER_MINOR_TICK_RGBA, width=1)
+        for y in range(minor_step, height, minor_step):
+            if y % step != 0:
+                draw.line([(0, y), (min(6, width - 1), y)], fill=_RULER_MINOR_TICK_RGBA, width=1)
+
+    # 4. 顶边与左边 100px 主刻度与高对比度紧凑标签（自动防越界裁剪）
+    for x in range(step, width, step):
+        draw.line([(x, 0), (x, min(10, height - 1))], fill=_RULER_TICK_RGBA, width=1)
+        label = str(x)
+        l, t, r, b = draw.textbbox((0, 0), label, font=font)
+        tw, th = r - l, b - t
+        bx0 = x + 2
+        if bx0 + tw + 4 > width:
+            bx0 = max(0, x - tw - 5)
+        by0 = 2
+        draw.rectangle([bx0, by0, bx0 + tw + 3, by0 + th + 3], fill=_RULER_BADGE_RGBA)
+        draw.text((bx0 + 2 - l, by0 + 2 - t), label, fill=_RULER_TEXT_RGBA, font=font)
+
+    for y in range(step, height, step):
+        draw.line([(0, y), (min(10, width - 1), y)], fill=_RULER_TICK_RGBA, width=1)
+        label = str(y)
+        l, t, r, b = draw.textbbox((0, 0), label, font=font)
+        tw, th = r - l, b - t
+        bx0 = 2
+        by0 = y + 2
+        if by0 + th + 4 > height:
+            by0 = max(0, y - th - 5)
+        draw.rectangle([bx0, by0, bx0 + tw + 3, by0 + th + 3], fill=_RULER_BADGE_RGBA)
+        draw.text((bx0 + 2 - l, by0 + 2 - t), label, fill=_RULER_TEXT_RGBA, font=font)
+
+    return target
 
 # 需要强制释放的修饰键 KeySym 列表
 _MODIFIER_KEYSYMS = (
@@ -91,16 +172,18 @@ class GuardedX11Executor:
     3. 中文短文本通过受控短生命周期 xclip 进程组粘贴后立即 killpg + wait 回收，不留孤儿进程。
     """
 
-    def __init__(self, display_str: str, xauth_path: str) -> None:
+    def __init__(self, display_str: str, xauth_path: str, *, draw_ruler: bool = False) -> None:
         if not display_str or not display_str.startswith(":"):
             raise ValueError(f"无效的工作区显示号: {display_str!r}")
         if not xauth_path:
             raise ValueError("必须提供工作区独立 XAUTHORITY 文件路径")
         self._display_str = display_str
         self._xauth_path = xauth_path
+        self._draw_ruler = bool(draw_ruler)
         self._io_lock = threading.Lock()
         self._closed = False
         self._dpy = None
+        self._cached_geometry: tuple[int, int] | None = None
 
     def _ws_env(self) -> dict[str, str]:
         env = {
@@ -142,6 +225,7 @@ class GuardedX11Executor:
         return self._dpy
 
     def _drop_display(self) -> None:
+        self._cached_geometry = None
         if self._dpy is not None:
             from Xlib.error import ConnectionClosedError, DisplayError, XError
 
@@ -152,27 +236,82 @@ class GuardedX11Executor:
             finally:
                 self._dpy = None
 
-    def capture(self) -> tuple[bytes, int, int]:
-        """直接从工作区 X11 根窗口读取 ZPixmap 并编码为 PNG。"""
+    def _drain_root_resize(self, dpy: Any, root: Any) -> None:
+        """非阻塞消费本地队列中的根窗口 ConfigureNotify，使窗口放大后缓存立即更新。"""
         from Xlib import X
+
+        pending_fn = getattr(dpy, "pending_events", None)
+        if not callable(pending_fn):
+            return
+        pending = pending_fn()
+        if not isinstance(pending, int) or pending <= 0:
+            return
+        root_id = getattr(root, "id", None)
+        for _ in range(pending):
+            ev = dpy.next_event()
+            if getattr(ev, "type", None) != X.ConfigureNotify:
+                continue
+            ev_win = getattr(ev, "window", None)
+            if ev_win is not None and ev_win != root and getattr(ev_win, "id", None) != root_id:
+                continue
+            w = getattr(ev, "width", None)
+            h = getattr(ev, "height", None)
+            if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+                self._cached_geometry = (w, h)
+
+    def _get_root_geometry(self, root: Any) -> tuple[int, int]:
+        if self._cached_geometry is None:
+            from Xlib import X
+
+            change_attrs = getattr(root, "change_attributes", None)
+            if callable(change_attrs):
+                try:
+                    change_attrs(event_mask=X.StructureNotifyMask)
+                except Exception:
+                    pass
+            geom = root.get_geometry()
+            self._cached_geometry = (int(geom.width), int(geom.height))
+        return self._cached_geometry
+
+    def capture(self) -> tuple[bytes, int, int]:
+        """直接从工作区 X11 根窗口读取 ZPixmap，锁外完成可选标尺叠加与快速 PNG 编码。"""
+        from Xlib import X
+        from Xlib.error import XError
 
         with self._io_lock:
             try:
                 dpy = self._ensure_display()
                 root = dpy.screen().root
-                geom = root.get_geometry()
-                width, height = int(geom.width), int(geom.height)
-                raw = root.get_image(0, 0, width, height, X.ZPixmap, 0xFFFFFFFF)
-                # 24/32-bit Xephyr 小端序 ZPixmap 像素布局为 BGRX
-                img = Image.frombytes("RGB", (width, height), raw.data, "raw", "BGRX")
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                return buf.getvalue(), width, height
+                self._drain_root_resize(dpy, root)
+                width, height = self._get_root_geometry(root)
+                try:
+                    raw = root.get_image(0, 0, width, height, X.ZPixmap, 0xFFFFFFFF)
+                except XError:
+                    # 窗口可能已缩小导致 BadMatch：失效缓存、重新查询几何尺寸并重试一次
+                    self._cached_geometry = None
+                    width, height = self._get_root_geometry(root)
+                    raw = root.get_image(0, 0, width, height, X.ZPixmap, 0xFFFFFFFF)
+                # get_image 往返顺带拉取已排队的 ConfigureNotify；若窗口已放大则立即按新尺寸重抓
+                self._drain_root_resize(dpy, root)
+                if self._cached_geometry is not None and self._cached_geometry != (width, height):
+                    width, height = self._cached_geometry
+                    raw = root.get_image(0, 0, width, height, X.ZPixmap, 0xFFFFFFFF)
+                raw_data = raw.data
             except DisplayUnavailableError:
                 raise
             except Exception as exc:
                 self._drop_display()
                 raise DisplayUnavailableError(f"工作区 {self._display_str} 截屏失败: {exc}") from exc
+
+        # 图像构造、标尺绘制与 PNG 压缩全部放在 _io_lock 之外，避免阻塞接管释键或急停
+        try:
+            # 24/32-bit Xephyr 小端序 ZPixmap 像素布局为 BGRX
+            img = Image.frombytes("RGB", (width, height), raw_data, "raw", "BGRX")
+            if self._draw_ruler:
+                _draw_coordinate_ruler(img, in_place=True)
+            return _encode_png_fast(img), width, height
+        except Exception as exc:
+            raise DisplayUnavailableError(f"工作区 {self._display_str} 图像编码失败: {exc}") from exc
 
     def run_click(self, x: int, y: int) -> None:
         """通过 XTEST 向工作区发送左键单击。"""
@@ -370,9 +509,10 @@ def _executor_io(method: Callable[..., None], timeout: float) -> None:
 class FakeExecutor:
     """离线并发测试用假执行器：支持人为注入延迟、阻塞栅栏与故障。"""
 
-    def __init__(self, width: int = 800, height: int = 600) -> None:
+    def __init__(self, width: int = 800, height: int = 600, *, draw_ruler: bool = False) -> None:
         self.width = width
         self.height = height
+        self.draw_ruler = bool(draw_ruler)
         self.document_text: str = ""
         self.ops: list[tuple[str, object]] = []
         self.release_calls: int = 0
@@ -388,9 +528,9 @@ class FakeExecutor:
 
     def _make_png(self) -> bytes:
         img = Image.new("RGB", (self.width, self.height), color=(245, 248, 250))
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        return buf.getvalue()
+        if self.draw_ruler:
+            _draw_coordinate_ruler(img, in_place=True)
+        return _encode_png_fast(img)
 
     def _check_alive(self) -> None:
         if self.closed or self.fail_display:

@@ -28,6 +28,7 @@ dsh web --patch dsh/collab_os.patch.yml
 
 - `collab-os --ui codex` 将 Xephyr 嵌入小窗。点击画面发起接管，等状态变为「你已接管控制权」再操作。交还后智能体须重新观察。
 - `--always-on-top` 启动时置顶。`--no-overlay` 关闭透明动画，仍保留输入门禁、接管、急停和事件抽屉。
+- `--ruler` 在 `observe` 返回给 MCP 的截图副本上叠加 100px 轻量坐标标尺与淡网格（不影响真实桌面与分辨率映射），提升视觉模型首次点击命中率。
 - `collab-os --ui tk` 使用原有 Tk 控制窗和独立 Xephyr。只用 Tk、`--headless`、`--self-test` 或运行后端测试时，可用 `pip install -e '.[dev]'` 省去 Qt。打包需要 `.[dev,ui]`。
 - 嵌入模式优先在独立 D-Bus 会话启动工作区 IBus。人工拼音输入需在 Xorg 中验证候选窗、选词和 Esc 取消，智能体的中文粘贴走独立的 xclip 路径。
 

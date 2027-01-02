@@ -165,7 +165,10 @@ def build_mcp_server(arbiter: ControlArbiter) -> MCPServer:
 
     @mcp.tool(
         name="observe",
-        description="截取虚拟工作区任务窗口的最新画面，返回 PNG 图像以及一次性 view_id、generation、宽高和当前状态。",
+        description=(
+            "截取虚拟工作区任务窗口的最新画面，返回 PNG 图像以及一次性 view_id、generation、宽高和当前状态。"
+            "若启用了坐标标尺（--ruler），截图副本边缘及 100px 刻度数值直接对应原图像素坐标 (x, y)。"
+        ),
     )
     async def observe(reason: str = "") -> list[TextContent | ImageContent]:
         resp, obs = await asyncio.to_thread(arbiter.observe, reason)
