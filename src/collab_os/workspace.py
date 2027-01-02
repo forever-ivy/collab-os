@@ -19,7 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .models import ProcessRecord, WorkspaceConfig
+from .models import MCP_TOKEN_ENV_VAR, ProcessRecord, WorkspaceConfig
 
 
 class WorkspaceError(RuntimeError):
@@ -54,6 +54,7 @@ class WorkspaceHandle:
 def _system_process_env(base: dict[str, str] | None = None) -> dict[str, str]:
     """仅在外部程序的环境副本中撤销 PyInstaller 注入，保留执行器的最小环境。"""
     env = os.environ.copy() if base is None else base.copy()
+    env.pop(MCP_TOKEN_ENV_VAR, None)
     if getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS") or "LD_LIBRARY_PATH_ORIG" in os.environ:
         original = os.environ.get("LD_LIBRARY_PATH_ORIG")
         if original:
@@ -178,10 +179,11 @@ class WorkspaceManager:
             os.makedirs(env[name], mode=0o700, exist_ok=True)
         env.setdefault("LANG", "C.UTF-8")
         env.setdefault("LC_ALL", "C.UTF-8")
-        # 清空宿主 D-Bus 与会话管理器地址，避免受管应用复用主桌面单实例
+        # 清空宿主 D-Bus、会话管理器地址及 MCP 认证令牌，避免受管应用复用主桌面单实例或越权调用 MCP
         env.pop("DBUS_SESSION_BUS_ADDRESS", None)
         env.pop("SESSION_MANAGER", None)
         env.pop("DESKTOP_STARTUP_ID", None)
+        env.pop(MCP_TOKEN_ENV_VAR, None)
         return env
 
     def _create_xauth(self, display_str: str, xauth_path: str) -> None:
