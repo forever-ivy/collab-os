@@ -20,6 +20,33 @@ _STATE_COLORS: dict[str, tuple[str, str]] = {
     ControlState.STOPPED.value: ("#FEE2E2", "#B91C1C"),
 }
 
+_BUTTON_COLORS: dict[str, dict[str, str]] = {
+    "start": {
+        "bg": "#0F766E",
+        "fg": "#FFFFFF",
+        "activebackground": "#115E59",
+        "activeforeground": "#FFFFFF",
+    },
+    "takeover": {
+        "bg": "#B45309",
+        "fg": "#FFFFFF",
+        "activebackground": "#92400E",
+        "activeforeground": "#FFFFFF",
+    },
+    "handback": {
+        "bg": "#2563EB",
+        "fg": "#FFFFFF",
+        "activebackground": "#1D4ED8",
+        "activeforeground": "#FFFFFF",
+    },
+    "stop": {
+        "bg": "#DC2626",
+        "fg": "#FFFFFF",
+        "activebackground": "#B91C1C",
+        "activeforeground": "#FFFFFF",
+    },
+}
+
 _FONT_FAMILY = "Noto Sans CJK SC"
 
 
@@ -116,8 +143,7 @@ class ControlWindow:
             text="启动工作区",
             width=11,
             font=(_FONT_FAMILY, self._f(10), "bold"),
-            bg="#0F766E",
-            fg="white",
+            **_BUTTON_COLORS["start"],
             command=self._on_start_clicked,
         )
         self.btn_start.pack(side=tk.LEFT, padx=4)
@@ -127,8 +153,7 @@ class ControlWindow:
             text="人工接管",
             width=11,
             font=(_FONT_FAMILY, self._f(10), "bold"),
-            bg="#D97706",
-            fg="white",
+            **_BUTTON_COLORS["takeover"],
             command=self._on_takeover_clicked,
         )
         self.btn_takeover.pack(side=tk.LEFT, padx=4)
@@ -138,8 +163,7 @@ class ControlWindow:
             text="交还控制权",
             width=11,
             font=(_FONT_FAMILY, self._f(10), "bold"),
-            bg="#2563EB",
-            fg="white",
+            **_BUTTON_COLORS["handback"],
             command=self._on_handback_clicked,
         )
         self.btn_handback.pack(side=tk.LEFT, padx=4)
@@ -149,8 +173,7 @@ class ControlWindow:
             text="急停",
             width=9,
             font=(_FONT_FAMILY, self._f(10), "bold"),
-            bg="#DC2626",
-            fg="white",
+            **_BUTTON_COLORS["stop"],
             command=self._on_stop_clicked,
         )
         self.btn_stop.pack(side=tk.LEFT, padx=4)
