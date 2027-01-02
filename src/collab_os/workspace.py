@@ -449,6 +449,36 @@ class WorkspaceManager:
         rc_path.write_text(template.replace("</applications>", rule + "</applications>", 1), encoding="utf-8")
         return str(rc_path)
 
+    @staticmethod
+    def _is_snap_firefox(ff_bin: str) -> bool:
+        """识别 Ubuntu 24.04 的 Snap Firefox 及其 /usr/bin/firefox 包装脚本。"""
+        try:
+            resolved = os.path.realpath(ff_bin)
+        except OSError:
+            resolved = ff_bin
+        if "/snap/" in ff_bin or "/snap/" in resolved:
+            return True
+        try:
+            with open(ff_bin, "rb") as fp:
+                head = fp.read(4096)
+            return b"/snap/bin/firefox" in head
+        except OSError:
+            return False
+
+    @staticmethod
+    def _write_firefox_profile_prefs(profile_dir: str) -> None:
+        """为全新隔离的 Firefox 配置关闭首次启动弹窗与自动翻译浮层，避免遮挡任务页面。"""
+        prefs = (
+            'user_pref("browser.translations.automaticallyPopup", false);\n'
+            'user_pref("datareporting.policy.firstRunURL", "");\n'
+            'user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);\n'
+            'user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);\n'
+            'user_pref("browser.startup.homepage_override.mstone", "ignore");\n'
+            'user_pref("browser.shell.checkDefaultBrowser", false);\n'
+            'user_pref("trailhead.firstrun.didSeeAboutWelcome", true);\n'
+        )
+        Path(profile_dir, "user.js").write_text(prefs, encoding="utf-8")
+
     def _build_app_command(
         self, app_preset: str, runtime_dir: str, app_url: str | None, *, has_session: bool = False
     ) -> list[str]:
@@ -470,10 +500,62 @@ class WorkspaceManager:
                 raise WorkspaceError("未找到 firefox 浏览器")
             profile_dir = os.path.join(runtime_dir, "firefox_profile")
             os.makedirs(profile_dir, mode=0o700, exist_ok=True)
+            self._write_firefox_profile_prefs(profile_dir)
             url = app_url or self.config.app_url
             return prefix + [ff_bin, "--no-remote", "--profile", profile_dir, url]
 
         raise WorkspaceError(f"不支持的应用预设: {app_preset}")
+
+    def _prepare_app_launch(
+        self,
+        app_preset: str,
+        runtime_dir: str,
+        xauth_path: str,
+        ws_env: dict[str, str],
+        app_url: str | None,
+        workspace_id: str,
+    ) -> tuple[list[str], dict[str, str]]:
+        """构造受管应用启动命令与环境；为 Ubuntu Snap Firefox 自动适配可见路径与 cgroup 追踪。"""
+        if app_preset == "firefox":
+            ff_bin = shutil.which("firefox")
+            if not ff_bin:
+                raise WorkspaceError("未找到 firefox 浏览器")
+            if self._is_snap_firefox(ff_bin):
+                # Snap 沙箱拥有独立 /tmp 挂载命名空间，且 snap run 需要通过用户 systemd1 追踪进程，
+                # 不能套用无 systemd1 的 dbus-run-session，也不能把 profile/Xauthority 放在 /tmp 下。
+                snap_root = os.path.join(os.path.expanduser("~"), "snap", "firefox", "common")
+                os.makedirs(snap_root, mode=0o700, exist_ok=True)
+                snap_ws_dir = os.path.join(snap_root, f"collab_os_{workspace_id}")
+                os.makedirs(snap_ws_dir, mode=0o700, exist_ok=True)
+                os.chmod(snap_ws_dir, 0o700)
+                self._pending_runtime_dirs.add(snap_ws_dir)
+
+                profile_dir = os.path.join(snap_ws_dir, "profile")
+                os.makedirs(profile_dir, mode=0o700, exist_ok=True)
+                self._write_firefox_profile_prefs(profile_dir)
+                snap_xauth = os.path.join(snap_ws_dir, "Xauthority")
+                shutil.copy2(xauth_path, snap_xauth)
+                os.chmod(snap_xauth, 0o600)
+
+                app_env = ws_env.copy()
+                app_env["XAUTHORITY"] = snap_xauth
+                host_runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+                if os.path.isdir(host_runtime):
+                    app_env["XDG_RUNTIME_DIR"] = host_runtime
+                    host_bus = os.path.join(host_runtime, "bus")
+                    if os.path.exists(host_bus):
+                        app_env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={host_bus}"
+                    else:
+                        app_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+                else:
+                    app_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+                url = app_url or self.config.app_url
+                return [ff_bin, "--no-remote", "--profile", profile_dir, url], app_env
+
+        cmd = self._build_app_command(
+            app_preset, runtime_dir, app_url, has_session="DBUS_SESSION_BUS_ADDRESS" in ws_env
+        )
+        return cmd, ws_env
 
     def start_workspace(
         self,
@@ -561,13 +643,13 @@ class WorkspaceManager:
                     raise WorkspaceError(f"Openbox 启动后提前退出（退出码 {ob_mp.proc.returncode}）")
 
                 # 3. 启动隔离目标应用（Mousepad 或 Firefox）
-                app_cmd = self._build_app_command(
-                    preset, runtime_dir, app_url, has_session="DBUS_SESSION_BUS_ADDRESS" in ws_env
+                app_cmd, app_env = self._prepare_app_launch(
+                    preset, runtime_dir, xauth_path, ws_env, app_url, workspace_id
                 )
                 app_mp = self._spawn(
                     role=preset,
                     cmd=app_cmd,
-                    env=ws_env,
+                    env=app_env,
                     log_dir=runtime_dir,
                 )
                 self._wait_app_window(app_mp.proc, ws_env, preset, timeout_sec=6.0, screen_size=screen_size)
