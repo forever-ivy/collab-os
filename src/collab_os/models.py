@@ -111,6 +111,7 @@ class WorkspaceConfig:
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 18765
     log_path: str | None = None
+    observe_ruler: bool = False
 
 
 @dataclass(slots=True)

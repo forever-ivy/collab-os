@@ -187,7 +187,12 @@ class UiController(QObject):
                 raise RuntimeError("Xephyr 在工作区挂载前已退出")
             if cancel.is_set():
                 return None
-            executor = GuardedX11Executor(handle.display_str, handle.xauth_path)
+            draw_ruler = getattr(self.config, "observe_ruler", False) is True
+            executor = (
+                GuardedX11Executor(handle.display_str, handle.xauth_path, draw_ruler=True)
+                if draw_ruler
+                else GuardedX11Executor(handle.display_str, handle.xauth_path)
+            )
             attach = self.arbiter.attach_workspace
             kwargs = {"display_str": handle.display_str}
             # Do not retry a TypeError from *inside* attach: it may have committed.

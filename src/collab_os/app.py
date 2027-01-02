@@ -17,7 +17,13 @@ from collab_os.models import ControlState, ErrorCode, WorkspaceConfig
 from collab_os.workspace import WorkspaceError, WorkspaceHandle, WorkspaceManager
 
 
-def _start_standalone(wm: WorkspaceManager, arbiter: ControlArbiter, **options: str) -> WorkspaceHandle:
+def _start_standalone(
+    wm: WorkspaceManager,
+    arbiter: ControlArbiter,
+    *,
+    draw_ruler: bool | None = None,
+    **options: str,
+) -> WorkspaceHandle:
     """独立模式与自检共用启动栅栏，避免 watchdog 早退后仍发布就绪。"""
     token = arbiter.begin_launch_token()
     handle = None
@@ -29,7 +35,16 @@ def _start_standalone(wm: WorkspaceManager, arbiter: ControlArbiter, **options: 
             raise WorkspaceError("工作区启动已取消")
         if handle.exited.is_set():
             raise WorkspaceError("Xephyr 在挂载前退出")
-        executor = GuardedX11Executor(handle.display_str, handle.xauth_path)
+        use_ruler = (
+            draw_ruler is True
+            if draw_ruler is not None
+            else (getattr(getattr(wm, "config", None), "observe_ruler", False) is True)
+        )
+        executor = (
+            GuardedX11Executor(handle.display_str, handle.xauth_path, draw_ruler=True)
+            if use_ruler
+            else GuardedX11Executor(handle.display_str, handle.xauth_path)
+        )
         result = arbiter.attach_workspace(
             handle.workspace_id, executor, display_str=handle.display_str, launch_token=token
         )
@@ -70,7 +85,7 @@ def _run_self_test(config: WorkspaceConfig) -> int:
         "host_display": os.environ.get("DISPLAY", ""),
     }
     try:
-        handle = _start_standalone(wm, arbiter, app_preset="mousepad")
+        handle = _start_standalone(wm, arbiter, draw_ruler=config.observe_ruler, app_preset="mousepad")
 
         obs_resp, obs = arbiter.observe("self_test_initial")
         assert obs_resp.ok and obs is not None, obs_resp.message
@@ -145,6 +160,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ui", choices=["codex", "tk"], default="codex", help="控制窗类型，默认 Codex 小窗")
     p.add_argument("--always-on-top", action="store_true", help="Codex 小窗启动时置顶")
     p.add_argument("--no-overlay", action="store_true", help="关闭 Codex 透明动画，保留物理输入门禁")
+    p.add_argument(
+        "--ruler",
+        action="store_true",
+        help="在 observe 返回给 MCP 的截图副本上叠加 100px 轻量坐标标尺，辅助视觉模型精确定位",
+    )
     return p
 
 
@@ -159,6 +179,7 @@ def main(argv: list[str] | None = None) -> int:
         mcp_host="127.0.0.1",
         mcp_port=args.mcp_port,
         log_path=args.log_path,
+        observe_ruler=args.ruler,
     )
 
     if args.self_test:
@@ -195,7 +216,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.headless:
             try:
-                handle = _start_standalone(wm, arbiter, app_preset=config.app_preset, app_url=config.app_url)
+                handle = _start_standalone(
+                    wm,
+                    arbiter,
+                    draw_ruler=config.observe_ruler,
+                    app_preset=config.app_preset,
+                    app_url=config.app_url,
+                )
             except WorkspaceError as exc:
                 print(f"[collab-os] 无控制窗模式启动失败: {exc}", file=sys.stderr)
                 return 1
