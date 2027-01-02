@@ -3,7 +3,6 @@
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
-    QAbstractButton,
     QButtonGroup,
     QFrame,
     QHBoxLayout,
@@ -15,7 +14,7 @@ from PySide6.QtWidgets import (
 from collab_os.models import ControlState as State
 
 from .orb_widget import OrbWidget
-from .theme import HUD_HEIGHT, STATES, TAKEOVER_STATES, TEXT, TOAST_MS
+from .theme import BLUE, HUD_HEIGHT, STATES, TAKEOVER_STATES, TEXT, TOAST_MS
 
 
 def button(label, style="", tip=""):
@@ -29,26 +28,42 @@ def button(label, style="", tip=""):
     return item
 
 
-class _WindowDot(QAbstractButton):
-    def __init__(self, close):
-        super().__init__()
-        self.is_close = close
-        self.setFixedSize(19, 28)
-        self.setToolTip("关闭" if close else "最小化")
+class _IconButton(QPushButton):
+    """Shared focusable 28x28 icon button base meeting WCAG 2.2 target and focus rules."""
+
+    def __init__(self, tip="", parent=None):
+        super().__init__(parent)
+        self.setObjectName("icon")
+        self.setMinimumSize(28, 28)
+        self.setFixedSize(28, 28)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
-        self.setAccessibleName(self.toolTip())
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        if tip:
+            self.setToolTip(tip)
+            self.setAccessibleName(tip)
+
+
+class _WindowDot(_IconButton):
+    def __init__(self, close):
+        super().__init__("关闭" if close else "最小化")
+        self.is_close = close
 
     def paintEvent(self, event):
+        super().paintEvent(event)
+        active = self.underMouse() or self.hasFocus()
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if self.hasFocus():
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(BLUE), 1.5))
+                p.drawRoundedRect(QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5), 12.5, 12.5)
             p.translate(self.width() / 2, self.height() / 2)
             p.setPen(Qt.PenStyle.NoPen)
             colour = QColor("#FF5F57" if self.is_close else "#FEBC2E")
-            p.setBrush(colour if self.underMouse() else QColor(255, 255, 255, 56))
+            p.setBrush(colour if active else QColor(255, 255, 255, 56))
             p.drawEllipse(QPointF(), 5.5, 5.5)
-            if self.underMouse():
+            if active:
                 p.setPen(QPen(QColor(32, 15, 6, 180), 1.2))
                 if self.is_close:
                     p.drawLine(-2, -2, 2, 2)
@@ -57,23 +72,38 @@ class _WindowDot(QAbstractButton):
                     p.drawLine(-3, 0, 3, 0)
 
 
-class _Tool(QPushButton):
+class _WindowMenuButton(_IconButton):
+    def __init__(self, tip="窗口操作"):
+        super().__init__(tip)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        active = self.underMouse() or self.hasFocus() or self.isDown()
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.translate(self.width() / 2, self.height() / 2)
+            colour = QColor(TEXT if active else "#B3BBCA")
+            if not self.isEnabled():
+                colour.setAlpha(90)
+            p.setPen(
+                QPen(colour, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            )
+            for y in (-4, 0, 4):
+                p.drawLine(QPointF(-5.5, y), QPointF(5.5, y))
+
+
+class _Tool(_IconButton):
     def __init__(self, name, tip):
-        super().__init__()
+        super().__init__(tip)
         self.name = name
-        self.setObjectName("icon")
-        self.setFixedSize(28, 28)
         self.setCheckable(True)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip(tip)
-        self.setAccessibleName(tip)
 
     def paintEvent(self, event):
         super().paintEvent(event)
         with QPainter(self) as p:
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             p.translate(14, 14)
-            colour = QColor(TEXT if self.isChecked() or self.underMouse() else "#B3BBCA")
+            colour = QColor(TEXT if self.isChecked() or self.underMouse() or self.hasFocus() else "#B3BBCA")
             if not self.isEnabled():
                 colour.setAlpha(90)
             p.setPen(
@@ -126,15 +156,21 @@ class HudPill(QWidget):
         self.setFixedHeight(HUD_HEIGHT)
         self._drag_offset = None
         row = QHBoxLayout(self)
-        row.setContentsMargins(11, 0, 12, 0)
+        row.setContentsMargins(9, 0, 9, 0)
         row.setSpacing(0)
         self.close_dot = _WindowDot(True)
         self.minimize_dot = _WindowDot(False)
+        self.window_actions = _WindowMenuButton("窗口操作")
         self.close_dot.clicked.connect(lambda: self.window().close())
         self.minimize_dot.clicked.connect(lambda: self.window().showMinimized())
-        row.addWidget(self.close_dot)
-        row.addWidget(self.minimize_dot)
-        row.addSpacing(10)
+        controls = QHBoxLayout()
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setSpacing(6)
+        controls.addWidget(self.close_dot)
+        controls.addWidget(self.minimize_dot)
+        controls.addWidget(self.window_actions)
+        row.addLayout(controls)
+        row.addSpacing(6)
         self.readout = QWidget()
         self.readout.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         policy = self.readout.sizePolicy()
@@ -142,7 +178,7 @@ class HudPill(QWidget):
         self.readout.setSizePolicy(policy)
         details = QHBoxLayout(self.readout)
         details.setContentsMargins(0, 0, 0, 0)
-        details.setSpacing(8)
+        details.setSpacing(6)
         self.orb = OrbWidget(size=20)
         self.status = QLabel(objectName="heading")
         self.keycap = QLabel(objectName="keycap")
@@ -150,7 +186,7 @@ class HudPill(QWidget):
         for widget in (self.orb, self.status, self.keycap):
             details.addWidget(widget)
         row.addWidget(self.readout)
-        row.addSpacing(8)
+        row.addSpacing(6)
         row.addStretch()
         self.start = button("启动", "primary")
         self.takeover = button("接管", "primary", "接管工作区")

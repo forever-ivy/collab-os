@@ -102,6 +102,30 @@ if find_spec("PySide6") is not None:
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.drawRoundedRect(rect, 12, 12)
 
+    class _ViewportScrollArea(QScrollArea):
+        def keyPressEvent(self, event):
+            key = event.key()
+            if key in (Qt.Key.Key_Home, Qt.Key.Key_End):
+                vbar = self.verticalScrollBar()
+                hbar = self.horizontalScrollBar()
+                if key == Qt.Key.Key_Home:
+                    if vbar.maximum() > vbar.minimum():
+                        vbar.setValue(vbar.minimum())
+                    if hbar.maximum() > hbar.minimum() and (
+                        vbar.maximum() == vbar.minimum() or event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+                    ):
+                        hbar.setValue(hbar.minimum())
+                else:
+                    if vbar.maximum() > vbar.minimum():
+                        vbar.setValue(vbar.maximum())
+                    if hbar.maximum() > hbar.minimum() and (
+                        vbar.maximum() == vbar.minimum() or event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+                    ):
+                        hbar.setValue(hbar.maximum())
+                event.accept()
+                return
+            super().keyPressEvent(event)
+
     class NativeViewport(QWidget):
         geometryChanged = Signal()
         parentInvalidated = Signal()
@@ -160,11 +184,12 @@ if find_spec("PySide6") is not None:
             loading.addWidget(QLabel("正在初始化独立工作区与安全门禁…", objectName="heading"))
             self.pages.addWidget(self.loading)
 
-            self.scroll = QScrollArea()
+            self.scroll = _ViewportScrollArea()
             self.scroll.setWidgetResizable(False)
             self.scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.scroll.setFrameShape(QFrame.Shape.NoFrame)
-            self.scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.scroll.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            self.scroll.setAccessibleName("工作区视口")
             self.surface = QWidget()
             self.surface.setStyleSheet("background: #0B0E14")
             self.surface.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)

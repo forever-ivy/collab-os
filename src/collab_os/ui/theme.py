@@ -66,7 +66,7 @@ QLabel {{ background: transparent; border: none; }}
 }}
 QPushButton {{
     background: transparent; border: 1px solid transparent; border-radius: 14px;
-    padding: 0 12px; font-weight: 500;
+    padding: 0 10px; font-weight: 500;
 }}
 QPushButton:hover {{ background: rgba(255,255,255,0.08); }}
 QPushButton:pressed, QPushButton:checked {{ background: rgba(255,255,255,0.14); }}
@@ -85,6 +85,8 @@ QPushButton#stop {{
 QPushButton#stop:hover {{ background: rgba(239,68,68,0.24); }}
 QPushButton#icon {{ padding: 0; }}
 QPushButton#icon:checked {{ border-color: rgba(255,255,255,0.13); }}
+QPushButton#icon:focus, QPushButton#icon:checked:focus {{ border-color: {BLUE}; }}
+QPushButton#icon::menu-indicator {{ image: none; width: 0px; }}
 QPushButton:disabled, QPushButton#primary:disabled {{
     color: #8994A5; background: rgba(255,255,255,0.06); border: none;
 }}
@@ -98,6 +100,15 @@ QPushButton:disabled, QPushButton#primary:disabled {{
 QScrollArea, QListWidget, QTextEdit {{
     border: none; background: transparent; selection-background-color: #24548A;
 }}
+QScrollArea:focus {{ border: 1px solid {BLUE}; }}
+QMenu {{
+    background: #1B1F29; color: {TEXT}; border: 1px solid rgba(255,255,255,0.14);
+    border-radius: 10px; padding: 4px;
+}}
+QMenu::item {{ padding: 6px 14px; border-radius: 6px; }}
+QMenu::item:selected {{ background: rgba(51,156,255,0.26); }}
+QMenu::item:disabled {{ color: #6E7787; }}
+QMenu::separator {{ height: 1px; background: rgba(255,255,255,0.10); margin: 4px 8px; }}
 QScrollBar {{ background: transparent; border: none; }}
 QScrollBar:vertical {{ width: 9px; }}
 QScrollBar:horizontal {{ height: 9px; }}
