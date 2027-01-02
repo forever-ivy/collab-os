@@ -55,10 +55,10 @@ _RULER_BADGE_RGBA = (15, 23, 42, 195)
 _RULER_TEXT_RGBA = (255, 255, 255, 255)
 
 
-def _encode_png_fast(img: Image.Image) -> bytes:
-    """使用低压缩等级（compress_level=1）快速编码标准 PNG，降低 ARM64 截屏耗时。"""
+def _encode_png_fast(img: Image.Image, *, compress_level: int = _PNG_COMPRESS_LEVEL) -> bytes:
+    """使用低压缩等级（默认 compress_level=1）快速编码标准 PNG，降低 ARM64 截屏耗时。"""
     buf = io.BytesIO()
-    img.save(buf, format="PNG", compress_level=_PNG_COMPRESS_LEVEL, optimize=False)
+    img.save(buf, format="PNG", compress_level=compress_level, optimize=False)
     return buf.getvalue()
 
 
@@ -172,18 +172,29 @@ class GuardedX11Executor:
     3. 中文短文本通过受控短生命周期 xclip 进程组粘贴后立即 killpg + wait 回收，不留孤儿进程。
     """
 
-    def __init__(self, display_str: str, xauth_path: str, *, draw_ruler: bool = False) -> None:
+    def __init__(
+        self,
+        display_str: str,
+        xauth_path: str,
+        *,
+        draw_ruler: bool = False,
+        png_compress_level: int = _PNG_COMPRESS_LEVEL,
+    ) -> None:
         if not display_str or not display_str.startswith(":"):
             raise ValueError(f"无效的工作区显示号: {display_str!r}")
         if not xauth_path:
             raise ValueError("必须提供工作区独立 XAUTHORITY 文件路径")
+        if isinstance(png_compress_level, bool) or not isinstance(png_compress_level, int) or not (0 <= png_compress_level <= 9):
+            raise ValueError(f"png_compress_level 必须为 0 到 9 之间的整数: {png_compress_level!r}")
         self._display_str = display_str
         self._xauth_path = xauth_path
         self._draw_ruler = bool(draw_ruler)
+        self._png_compress_level = png_compress_level
         self._io_lock = threading.Lock()
         self._closed = False
         self._dpy = None
         self._cached_geometry: tuple[int, int] | None = None
+        self._geometry_events_dpy: Any = None
 
     def _ws_env(self) -> dict[str, str]:
         env = {
@@ -226,6 +237,7 @@ class GuardedX11Executor:
 
     def _drop_display(self) -> None:
         self._cached_geometry = None
+        self._geometry_events_dpy = None
         if self._dpy is not None:
             from Xlib.error import ConnectionClosedError, DisplayError, XError
 
@@ -236,19 +248,34 @@ class GuardedX11Executor:
             finally:
                 self._dpy = None
 
+    def _subscribe_geometry_events(self, dpy: Any, root: Any) -> None:
+        """首次连接时在根窗口订阅 StructureNotifyMask，用于感知 Xephyr 尺寸变化。"""
+        if self._geometry_events_dpy is dpy:
+            return
+        from Xlib import X
+
+        change_attributes = getattr(root, "change_attributes", None)
+        if callable(change_attributes):
+            try:
+                change_attributes(event_mask=X.StructureNotifyMask)
+            except Exception:
+                pass  # 兼容精简测试替身
+        self._geometry_events_dpy = dpy
+
     def _drain_root_resize(self, dpy: Any, root: Any) -> None:
-        """非阻塞消费本地队列中的根窗口 ConfigureNotify，使窗口放大后缓存立即更新。"""
+        """非阻塞消费本地队列中的根窗口 ConfigureNotify，更新或失效几何缓存。"""
         from Xlib import X
 
         pending_fn = getattr(dpy, "pending_events", None)
-        if not callable(pending_fn):
+        next_fn = getattr(dpy, "next_event", None)
+        if not callable(pending_fn) or not callable(next_fn):
             return
         pending = pending_fn()
-        if not isinstance(pending, int) or pending <= 0:
+        if isinstance(pending, bool) or not isinstance(pending, int) or pending <= 0:
             return
         root_id = getattr(root, "id", None)
         for _ in range(pending):
-            ev = dpy.next_event()
+            ev = next_fn()
             if getattr(ev, "type", None) != X.ConfigureNotify:
                 continue
             ev_win = getattr(ev, "window", None)
@@ -256,47 +283,58 @@ class GuardedX11Executor:
                 continue
             w = getattr(ev, "width", None)
             h = getattr(ev, "height", None)
-            if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+            if (
+                not isinstance(w, bool)
+                and isinstance(w, int)
+                and not isinstance(h, bool)
+                and isinstance(h, int)
+                and w > 0
+                and h > 0
+            ):
                 self._cached_geometry = (w, h)
-
-    def _get_root_geometry(self, root: Any) -> tuple[int, int]:
-        if self._cached_geometry is None:
-            from Xlib import X
-
-            change_attrs = getattr(root, "change_attributes", None)
-            if callable(change_attrs):
-                try:
-                    change_attrs(event_mask=X.StructureNotifyMask)
-                except Exception:
-                    pass
-            geom = root.get_geometry()
-            self._cached_geometry = (int(geom.width), int(geom.height))
-        return self._cached_geometry
+            else:
+                self._cached_geometry = None
 
     def capture(self) -> tuple[bytes, int, int]:
         """直接从工作区 X11 根窗口读取 ZPixmap，锁外完成可选标尺叠加与快速 PNG 编码。"""
         from Xlib import X
-        from Xlib.error import XError
 
         with self._io_lock:
             try:
                 dpy = self._ensure_display()
                 root = dpy.screen().root
+                self._subscribe_geometry_events(dpy, root)
                 self._drain_root_resize(dpy, root)
-                width, height = self._get_root_geometry(root)
+
+                used_cache = self._cached_geometry is not None
+                if used_cache:
+                    width, height = self._cached_geometry
+                else:
+                    geom = root.get_geometry()
+                    width, height = int(geom.width), int(geom.height)
+                    self._cached_geometry = (width, height)
+
                 try:
                     raw = root.get_image(0, 0, width, height, X.ZPixmap, 0xFFFFFFFF)
-                except XError:
-                    # 窗口可能已缩小导致 BadMatch：失效缓存、重新查询几何尺寸并重试一次
+                except DisplayUnavailableError:
+                    raise
+                except Exception:
+                    if not used_cache:
+                        raise
+                    # 窗口可能已缩小导致 BadMatch：清空缓存并重新查询几何后重试一次
                     self._cached_geometry = None
-                    width, height = self._get_root_geometry(root)
+                    geom = root.get_geometry()
+                    width, height = int(geom.width), int(geom.height)
+                    self._cached_geometry = (width, height)
                     raw = root.get_image(0, 0, width, height, X.ZPixmap, 0xFFFFFFFF)
+
                 # get_image 往返顺带拉取已排队的 ConfigureNotify；若窗口已放大则立即按新尺寸重抓
                 self._drain_root_resize(dpy, root)
                 if self._cached_geometry is not None and self._cached_geometry != (width, height):
                     width, height = self._cached_geometry
                     raw = root.get_image(0, 0, width, height, X.ZPixmap, 0xFFFFFFFF)
-                raw_data = raw.data
+
+                raw_data = bytes(raw.data)
             except DisplayUnavailableError:
                 raise
             except Exception as exc:
@@ -309,7 +347,11 @@ class GuardedX11Executor:
             img = Image.frombytes("RGB", (width, height), raw_data, "raw", "BGRX")
             if self._draw_ruler:
                 _draw_coordinate_ruler(img, in_place=True)
-            return _encode_png_fast(img), width, height
+            if self._png_compress_level == _PNG_COMPRESS_LEVEL:
+                png_bytes = _encode_png_fast(img)
+            else:
+                png_bytes = _encode_png_fast(img, compress_level=self._png_compress_level)
+            return png_bytes, width, height
         except Exception as exc:
             raise DisplayUnavailableError(f"工作区 {self._display_str} 图像编码失败: {exc}") from exc
 
