@@ -48,6 +48,7 @@ class Motion:
 
 class ViewportOverlayWindow(QWidget):
     takeoverRequested = Signal(str)
+    statusAnnounced = Signal(str, bool)
 
     def __init__(self, parent):
         super().__init__(
@@ -63,6 +64,7 @@ class ViewportOverlayWindow(QWidget):
         self.context = None
         self.transform = None
         self.hover = self.taking = self.closed = False
+        self._handoff_active = False
         self._hover_level = 0.0
         self._last_frame = 0
         self.clock = QElapsedTimer()
@@ -96,7 +98,13 @@ class ViewportOverlayWindow(QWidget):
             self.context = workspace_id, generation
 
     def set_control_state(self, state: State) -> None:
+        was_handoff = self._handoff_active
         self.state = state
+        self._handoff_active = state == State.HANDOFF_PENDING or (
+            self.taking and state in TAKEOVER_STATES
+        )
+        if self._handoff_active and not was_handoff:
+            self.statusAnnounced.emit("正在交接…", False)
         if state in (State.HUMAN_CONTROL, State.STOPPED):
             self.hide()
             self.clear_animations()
@@ -141,6 +149,7 @@ class ViewportOverlayWindow(QWidget):
                 f"操作未完成 · {event.code}" if event.phase == "failed" else guard_message(event.code)
             )
             self.toast_until = now + TOAST_MS
+            self.statusAnnounced.emit(self.toast, True)
         elif event.action_generation not in (None, event.generation) or event.code != "OK":
             return
         elif event.event == "observe_ok":

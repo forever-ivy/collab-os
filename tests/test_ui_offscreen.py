@@ -1476,3 +1476,239 @@ def test_pending_cleanup_without_residual_pids_blocks_start_and_exposes_retry(ma
     pending[0] = False
     win.controller.publish(force=True)
     assert win.viewport.start.isEnabled() and win.hud.stop.isHidden()
+
+
+def test_status_announcer_politeness_dedupe_and_fallback(app, monkeypatch):
+    from PySide6.QtGui import QAccessible
+    from PySide6.QtWidgets import QWidget
+
+    from collab_os.ui import a11y
+
+    recorded = []
+
+    def capture(event):
+        recorded.append(
+            (
+                event.object(),
+                event.type(),
+                event.message() if hasattr(event, "message") else None,
+                event.politeness() if hasattr(event, "politeness") else None,
+            )
+        )
+
+    monkeypatch.setattr(QAccessible, "updateAccessibility", capture)
+    now = [10.0]
+    target = QWidget()
+    announcer = a11y.StatusAnnouncer(target, cooldown_ms=500, clock=lambda: now[0])
+
+    assert not announcer.announce("   ")
+    assert announcer.announce_polite("工作区  就绪")
+    assert not announcer.announce_polite("工作区 就绪")  # deduplicated within cooldown
+    assert announcer.announce_assertive("工作区 就绪")  # assertive escalation allowed
+    now[0] += 0.6
+    assert announcer.announce_polite("工作区 就绪")  # allowed after cooldown
+
+    assert len(recorded) == 3
+    assert recorded[0] == (
+        target,
+        QAccessible.Event.Announcement,
+        "工作区 就绪",
+        QAccessible.AnnouncementPoliteness.Polite,
+    )
+    assert recorded[1] == (
+        target,
+        QAccessible.Event.Announcement,
+        "工作区 就绪",
+        QAccessible.AnnouncementPoliteness.Assertive,
+    )
+    assert recorded[2][3] == QAccessible.AnnouncementPoliteness.Polite
+
+    # Fallback when QAccessibleAnnouncementEvent is unavailable
+    recorded.clear()
+    monkeypatch.setattr(a11y, "QAccessibleAnnouncementEvent", None)
+    now[0] += 1.0
+    assert announcer.announce_polite("状态更新")
+    assert announcer.announce_assertive("已拦截动作")
+    assert recorded == [
+        (target, QAccessible.Event.NameChanged, None, None),
+        (target, QAccessible.Event.Alert, None, None),
+    ]
+    target.deleteLater()
+
+
+def test_hud_accessible_metadata_and_unelided_notice(make_window, monkeypatch):
+    from PySide6.QtGui import QAccessible
+
+    recorded = []
+
+    def capture(event):
+        if event.type() == QAccessible.Event.Announcement:
+            recorded.append((event.object(), event.message(), event.politeness()))
+
+    monkeypatch.setattr(QAccessible, "updateAccessibility", capture)
+    win, arb, _, _ = make_window(overlay_enabled=False)
+    win.resize(512, 406)
+
+    # Stopped state
+    assert win.hud.start.accessibleName() == "启动工作区"
+    assert "启动" in win.hud.start.accessibleDescription()
+
+    # Running state -> Esc shortcut + polite state announcement
+    recorded.clear()
+    arb.data["state"] = "AGENT_RUNNING"
+    win.controller.publish()
+    assert win.hud.stop.accessibleName() == "急停"
+    assert "Esc" in win.hud.stop.accessibleDescription()
+    assert "Ctrl+Shift+Esc" not in win.hud.stop.accessibleDescription()
+    assert win.hud.takeover.accessibleName() == "接管工作区"
+    assert win.hud.takeover.accessibleDescription()
+    assert (win, "智能体正在操作", QAccessible.AnnouncementPoliteness.Polite) in recorded
+
+    # Human control -> Ctrl+Shift+Esc shortcut + polite state announcement
+    recorded.clear()
+    arb.data["state"] = "HUMAN_CONTROL"
+    win.controller.publish()
+    assert win.hud.stop.accessibleName() == "急停"
+    assert "Ctrl+Shift+Esc" in win.hud.stop.accessibleDescription()
+    assert win.hud.handback.accessibleName() == "交还给智能体"
+    assert win.hud.handback.accessibleDescription()
+    assert (win, "你已接管控制权", QAccessible.AnnouncementPoliteness.Polite) in recorded
+
+    # Cleanup failed state -> retry cleanup metadata + assertive announcement
+    recorded.clear()
+    win.hud.set_state(State.STOPPED, can_start=False, cleanup_error="残留进程 PID 1234")
+    assert win.hud.stop.accessibleName() == "重试清理"
+    assert "残留进程 PID 1234" in win.hud.stop.accessibleDescription()
+    assert "残留进程 PID 1234" in win.hud.start.accessibleDescription()
+    assert any(
+        obj is win
+        and "残留进程 PID 1234" in msg
+        and pol == QAccessible.AnnouncementPoliteness.Assertive
+        for obj, msg, pol in recorded
+    )
+
+    # Long notice gets visually elided but stores full unelided text in accessibleName & announces assertively
+    recorded.clear()
+    long_notice = "已拦截过期或重复使用的画面，请先重新观察工作区后再发起新的操作请求以保障人工修改安全"
+    win.hud.notify(long_notice)
+    assert win.hud.notice.accessibleName() == long_notice
+    assert win.hud.notice.text() != long_notice
+    assert (win, long_notice, QAccessible.AnnouncementPoliteness.Assertive) in recorded
+    win.hud.clear_notice()
+    assert win.hud.notice.accessibleName() == ""
+
+
+def test_overlay_announcements_route_through_codex_window_without_focus(make_window, monkeypatch):
+    from PySide6.QtGui import QAccessible
+
+    recorded = []
+
+    def capture(event):
+        if event.type() == QAccessible.Event.Announcement:
+            recorded.append((event.object(), event.message(), event.politeness()))
+
+    monkeypatch.setattr(QAccessible, "updateAccessibility", capture)
+    win, arb, _, _ = make_window()
+    launch(win)
+    overlay = win.overlay
+    assert overlay is not None and overlay.isVisible()
+    assert bool(overlay.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
+    assert overlay.focusPolicy() == Qt.FocusPolicy.NoFocus
+
+    # Blocked event while overlay is visible: HudPill.notify is skipped, overlay still announces assertively on win
+    recorded.clear()
+    blocked = replace(click_event(), seq=10, phase="rejected", event="click_rejected", code="STALE_VIEW")
+    arb.events.append(blocked)
+    wait_for(lambda: overlay.toast == "已拦截过期或重复使用的画面")
+    assert win.hud.notice.isHidden()
+    assert (
+        win,
+        "已拦截过期或重复使用的画面",
+        QAccessible.AnnouncementPoliteness.Assertive,
+    ) in recorded
+
+    # Failed event also announces assertively on win
+    recorded.clear()
+    failed = replace(click_event(), seq=11, phase="failed", event="click_failed", code="INTERNAL_ERROR")
+    overlay.consume_event(failed)
+    assert (
+        win,
+        "操作未完成 · INTERNAL_ERROR",
+        QAccessible.AnnouncementPoliteness.Assertive,
+    ) in recorded
+
+    # Handoff state transition announces politely on win
+    recorded.clear()
+    overlay.set_control_state(State.HANDOFF_PENDING)
+    assert (win, "正在交接…", QAccessible.AnnouncementPoliteness.Polite) in recorded
+
+
+def test_inspector_drawer_a11y_flow_ledger_and_events(make_window, monkeypatch):
+    from PySide6.QtGui import QAccessible
+    from PySide6.QtWidgets import QListWidget
+
+    from collab_os.ui.inspector_drawer import FIELDS
+
+    a11y_events = []
+
+    def capture(event):
+        a11y_events.append((event.object(), event.type()))
+
+    monkeypatch.setattr(QAccessible, "updateAccessibility", capture)
+    win, arb, _, _ = make_window(overlay_enabled=False)
+    drawer = win.drawer
+
+    # _Flow accessible name, focus policy, description, and updateAccessibility on every ControlState change
+    assert drawer.flow.accessibleName() == "控制权流转状态轨"
+    assert drawer.flow.focusPolicy() == Qt.FocusPolicy.TabFocus
+    assert "停止" in drawer.flow.accessibleDescription()
+
+    for state, short in (
+        (State.IDLE, "就绪"),
+        (State.AGENT_RUNNING, "智能体"),
+        (State.HANDOFF_PENDING, "交接中"),
+        (State.HUMAN_CONTROL, "人工"),
+        (State.STOPPED, "停止"),
+    ):
+        a11y_events.clear()
+        arb.data["state"] = state.value
+        win.controller.publish()
+        assert short in drawer.flow.accessibleDescription()
+        assert (drawer.flow, QAccessible.Event.DescriptionChanged) in a11y_events
+
+    # All 11 ledger _Value widgets and self.processes paired via setBuddy and setAccessibleName
+    expected_fields = (*FIELDS, "MCP URL")
+    assert len(expected_fields) == 11
+    for field in expected_fields:
+        label = drawer.labels[field]
+        widget = drawer.values[field]
+        assert label.buddy() is widget
+        assert widget.accessibleName() == field
+    assert drawer._card_labels["受管进程组"].buddy() is drawer.processes
+    assert drawer.processes.accessibleName() == "受管进程组"
+
+    # self.events uses SingleSelection, accepts keyboard focus, and exposes full item metadata
+    assert drawer.events.selectionMode() == QListWidget.SelectionMode.SingleSelection
+    assert drawer.events.focusPolicy() == Qt.FocusPolicy.StrongFocus
+    assert drawer._card_labels["实时事件"].buddy() is drawer.events
+    assert drawer.events.accessibleName() == "实时事件"
+
+    ev = replace(
+        click_event(),
+        seq=42,
+        generation=3,
+        phase="rejected",
+        event="click_rejected",
+        code="STALE_VIEW",
+        reason="view_already_consumed",
+    )
+    drawer.append_events((ev,))
+    item = drawer.events.item(0)
+    drawer.events.setCurrentItem(item)
+    assert drawer.events.currentItem() is item
+    accessible_text = item.data(Qt.ItemDataRole.AccessibleTextRole)
+    accessible_desc = item.data(Qt.ItemDataRole.AccessibleDescriptionRole)
+    for token in ("拦截", "click_rejected", "STALE_VIEW", "view_already_consumed", "#42", "gen 3"):
+        assert token in accessible_text
+        assert token in accessible_desc
+
