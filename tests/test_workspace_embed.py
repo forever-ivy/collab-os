@@ -69,6 +69,7 @@ def desktop(monkeypatch):
     monkeypatch.setattr(workspace, "_pids_in_pgid", lambda _: [])
     monkeypatch.setattr(workspace, "find_free_display", lambda _: 78912345)
     monkeypatch.setattr(manager, "_terminate_process_group", terminate)
+    monkeypatch.setattr(manager, "_is_snap_firefox", lambda _path: False)
     monkeypatch.setattr(manager, "_wait_xephyr_ready", Mock(return_value=(720, 480)))
     monkeypatch.setattr(manager, "_wait_socket", Mock(return_value=True))
     monkeypatch.setattr(manager, "_wait_app_window", Mock())
@@ -616,3 +617,47 @@ def test_retry_after_residual_still_unlinks_stale_x11_lock_and_socket(monkeypatc
     assert second["cleanup_ok"] is True
     assert set(unlinked) == {"/tmp/.X142-lock", "/tmp/.X11-unix/X142"}
     assert manager.has_pending_cleanup() is False
+
+
+def test_snap_firefox_uses_snap_accessible_profile_xauth_and_cleans_up(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    wrapper = tmp_path / "firefox"
+    wrapper.write_text("#!/bin/sh\nexec /snap/bin/firefox \"$@\"\n", encoding="utf-8")
+    host_rt = tmp_path / "run_user_1000"
+    host_rt.mkdir()
+    (host_rt / "bus").write_text("", encoding="utf-8")
+    ws_rt = tmp_path / "ws_rt"
+    ws_rt.mkdir()
+    ws_xauth = ws_rt / "Xauthority"
+    ws_xauth.write_bytes(b"cookie")
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(host_rt))
+    monkeypatch.setattr(workspace.shutil, "which", lambda name: str(wrapper) if name == "firefox" else f"/bin/{name}")
+
+    manager = WorkspaceManager()
+    assert manager._is_snap_firefox(str(wrapper)) is True
+    ws_env = {
+        "DISPLAY": ":99",
+        "XAUTHORITY": str(ws_xauth),
+        "XDG_RUNTIME_DIR": str(ws_rt),
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/private_bus",
+    }
+    cmd, app_env = manager._prepare_app_launch(
+        "firefox", str(ws_rt), str(ws_xauth), ws_env, "http://127.0.0.1:8080/sheet.html", "ws-snap1"
+    )
+    snap_dir = fake_home / "snap" / "firefox" / "common" / "collab_os_ws-snap1"
+    assert cmd == [str(wrapper), "--no-remote", "--profile", str(snap_dir / "profile"), "http://127.0.0.1:8080/sheet.html"]
+    assert app_env["DISPLAY"] == ":99"
+    assert app_env["XAUTHORITY"] == str(snap_dir / "Xauthority")
+    assert (snap_dir / "Xauthority").read_bytes() == b"cookie"
+    assert app_env["XDG_RUNTIME_DIR"] == str(host_rt)
+    assert app_env["DBUS_SESSION_BUS_ADDRESS"] == f"unix:path={host_rt / 'bus'}"
+    assert str(snap_dir) in manager._pending_runtime_dirs
+
+    # stop_all removes the snap workspace dir cleanly
+    result = manager.stop_all()
+    assert result["cleanup_ok"] is True
+    assert not snap_dir.exists()
+
